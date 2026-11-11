@@ -43,10 +43,10 @@ async function main() {
   const cfg = reminder.normalizeConfig({
     enabled: true,
     channels: {
-      wxpusher: { enabled: true, appToken: 'AT_test', uids: 'UID_a, UID_b', topicIds: '', summaryPrefix: '管卡提醒' },
+      wxpusher: { enabled: true, appToken: 'AT_test', uids: 'UID_a, UID_b', topicIds: '', summaryPrefix: 'CC-Manager 提醒' },
       serverchan: { enabled: true, sendkey: 'SCT_test' },
-      bark: { enabled: true, deviceKey: 'bkkey', server: 'https://api.day.app', level: 'timeSensitive', group: '管卡' },
-      wecom: { enabled: true, webhookKey: 'WC_test', summaryPrefix: '管卡提醒' },
+      bark: { enabled: true, deviceKey: 'bkkey', server: 'https://api.day.app', level: 'timeSensitive', group: 'CC-Manager' },
+      wecom: { enabled: true, webhookKey: 'WC_test', summaryPrefix: 'CC-Manager 提醒' },
     },
   });
 
@@ -64,7 +64,7 @@ async function main() {
     const p = JSON.parse(wx.body);
     check('wxpusher: appToken 正确', p.appToken === 'AT_test', p.appToken);
     check('wxpusher: uids 解析为数组且去空格', JSON.stringify(p.uids) === '["UID_a","UID_b"]', JSON.stringify(p.uids));
-    check('wxpusher: summary 含前缀与标题', p.summary === '管卡提醒｜年费提醒：测试卡 还有 7 天', p.summary);
+    check('wxpusher: summary 含前缀与标题', p.summary === 'CC-Manager 提醒｜年费提醒：测试卡 还有 7 天', p.summary);
     check('wxpusher: contentType=3(markdown)', p.contentType === 3, String(p.contentType));
     check('wxpusher: content 含正文', p.content.includes('测试银行'));
   } else check('wxpusher 请求到达', false);
@@ -77,13 +77,13 @@ async function main() {
     const p = JSON.parse(bk.body);
     check('Bark: device_key 正确', p.device_key === 'bkkey', p.device_key);
     check('Bark: title 正确', p.title.includes('年费提醒'), p.title);
-    check('Bark: level/group 透传', p.level === 'timeSensitive' && p.group === '管卡', p.level + '/' + p.group);
+    check('Bark: level/group 透传', p.level === 'timeSensitive' && p.group === 'CC-Manager', p.level + '/' + p.group);
   } else check('Bark 请求到达', false);
   if (wc) {
     check('wecom: key 在 URL 上', wc.url.includes('key=WC_test'), wc.url);
     const p = JSON.parse(wc.body);
     check('wecom: msgtype=markdown', p.msgtype === 'markdown', p.msgtype);
-    check('wecom: content 含前缀与标题', p.markdown.content.includes('管卡提醒｜年费提醒：测试卡 还有 7 天'), p.markdown && p.markdown.content);
+    check('wecom: content 含前缀与标题', p.markdown.content.includes('CC-Manager 提醒｜年费提醒：测试卡 还有 7 天'), p.markdown && p.markdown.content);
     check('wecom: content 含正文', p.markdown.content.includes('测试银行'), p.markdown && p.markdown.content);
   } else check('wecom 请求到达', false);
 
@@ -91,13 +91,20 @@ async function main() {
   console.log('=== 1.5 wecom content 超长截断（4096 字节上限）===');
   {
     const long = '长'.repeat(5000); // 5000 个中文 = 15000 字节 > 4096
-    const rTrunc = await notifier.CHANNELS.wecom.send({ webhookKey: 'WC_test', summaryPrefix: '管卡提醒' }, '标题', long);
+    const rTrunc = await notifier.CHANNELS.wecom.send({ webhookKey: 'WC_test', summaryPrefix: 'CC-Manager 提醒' }, '标题', long);
     const wcReq = received.filter((x) => x.url.includes('webhook/send')).pop();
     const p = JSON.parse(wcReq.body).markdown.content;
     const buf = Buffer.from(p, 'utf8');
     check('截断后 content ≤ 4096 字节', buf.length <= 4096, String(buf.length));
-    check('截断落在字符边界（无乱码字节）', buf.length % 3 === 0 && buf[buf.length - 1] === 0x9f || buf.length === 4096, String(buf.length));
-    check('截断后仍保留前缀与标题', p.startsWith('管卡提醒｜标题'), p.slice(0, 20));
+    // 校验「落在字符边界」这一性质本身，而非写死末字节：
+    // UTF-8 多字节序列的**末**字节也在 0x80-0xbf 区间（与续字节同域），
+    // 因此不能只看末字节取值。正确判据是往返解码一致且不含替换字符 U+FFFD ——
+    // 若截断切在字符中间，解码结果必然出现 U+FFFD 且往返不一致。
+    // 旧断言写死 0x9f/4096，依赖当时前缀恰好占 22 字节；前缀字节数一变即误报。
+    const roundTripClean = Buffer.from(p, 'utf8').toString('utf8') === p && !p.includes('\uFFFD');
+    check('截断落在字符边界（无乱码字节）', roundTripClean,
+      buf.length + ' 字节, 往返一致=' + roundTripClean + ', 含U+FFFD=' + p.includes('\uFFFD'));
+    check('截断后仍保留前缀与标题', p.startsWith('CC-Manager 提醒｜标题'), p.slice(0, 20));
     check('成功判定不受截断影响', rTrunc.ok === true, JSON.stringify(rTrunc));
   }
 
@@ -114,22 +121,22 @@ async function main() {
     check('markdownToText: 待办项转 □', t.includes('□ 待办项'), t);
 
     // b) 兼容模式完整链路：msgtype=text + 剥离后内容
-    const rTxt = await notifier.CHANNELS.wecom.send({ webhookKey: 'WC_test', summaryPrefix: '管卡提醒', wechatCompat: true }, '标题', '- **银行**：测试银行\n- 年费：¥3600');
+    const rTxt = await notifier.CHANNELS.wecom.send({ webhookKey: 'WC_test', summaryPrefix: 'CC-Manager 提醒', wechatCompat: true }, '标题', '- **银行**：测试银行\n- 年费：¥3600');
     const txtReq = received.filter((x) => x.url.includes('webhook/send')).pop();
     const pTxt = JSON.parse(txtReq.body);
     check('兼容模式: msgtype=text', pTxt.msgtype === 'text', pTxt.msgtype);
     check('兼容模式: content 剥离标记', !pTxt.text.content.includes('**') && pTxt.text.content.includes('· 银行：测试银行'), pTxt.text.content);
-    check('兼容模式: 前缀与标题保留', pTxt.text.content.startsWith('管卡提醒｜标题'), pTxt.text.content.slice(0, 20));
+    check('兼容模式: 前缀与标题保留', pTxt.text.content.startsWith('CC-Manager 提醒｜标题'), pTxt.text.content.slice(0, 20));
     check('兼容模式: 发送成功', rTxt.ok === true, JSON.stringify(rTxt));
 
     // c) 兼容模式 2048 字节截断
-    const rTxtLong = await notifier.CHANNELS.wecom.send({ webhookKey: 'WC_test', summaryPrefix: '管卡提醒', wechatCompat: true }, '标题', '长'.repeat(3000));
+    const rTxtLong = await notifier.CHANNELS.wecom.send({ webhookKey: 'WC_test', summaryPrefix: 'CC-Manager 提醒', wechatCompat: true }, '标题', '长'.repeat(3000));
     const txtLong = JSON.parse(received.filter((x) => x.url.includes('webhook/send')).pop().body).text.content;
     check('兼容模式: 截断后 ≤ 2048 字节', Buffer.byteLength(txtLong, 'utf8') <= 2048, String(Buffer.byteLength(txtLong, 'utf8')));
     check('兼容模式: 截断不影响成功判定', rTxtLong.ok === true, JSON.stringify(rTxtLong));
 
     // d) 默认（关兼容模式）仍发 markdown 4096
-    const rMd = await notifier.CHANNELS.wecom.send({ webhookKey: 'WC_test', summaryPrefix: '管卡提醒' }, 'T', 'b');
+    const rMd = await notifier.CHANNELS.wecom.send({ webhookKey: 'WC_test', summaryPrefix: 'CC-Manager 提醒' }, 'T', 'b');
     const pMd = JSON.parse(received.filter((x) => x.url.includes('webhook/send')).pop().body);
     check('默认模式: 仍 msgtype=markdown', rMd.ok === true && pMd.msgtype === 'markdown', pMd.msgtype);
   }
@@ -345,7 +352,7 @@ async function main() {
     // （持卡卡种匹配走 cardKey 四元组，需带上库内 seed4 的 bank/name/org/level）
     const importRes = await routes.handle('POST', '/api/mycards/import', new URL('http://x/p'), {
       mode: 'merge',
-      data: { schema: 'guanka-backup',
+      data: { schema: 'cc-manager-backup',
         cardTypes: [{ id: 'src_seed', bank: seed4.bank, name: seed4.name, org: seed4.org, level: seed4.level, annualFee: 0 }],
         myCards: [{ id: 'mc_imp', cardId: 'src_seed', bank: seed4.bank, name: seed4.name, org: seed4.org, level: seed4.level, annualFee: 0, alias: '导入月测试' }],
         bills: [{ id: 'bill_imp1', myCardId: 'mc_imp', month: '2026-13', amount: 50 }, { id: 'bill_imp2', myCardId: 'mc_imp', month: '2026-06', amount: 60 }] },
@@ -624,7 +631,7 @@ async function main() {
   // 云同步场景：initCloudSync 在每次 boot 时 merge 导入云端备份。备份与本地卡
   // 完全相同（全 dedup）且 billGroups 为空（旧备份/未含组）→ 不得清空现存组
   const backupNoGroups = {
-    schema: 'guanka-backup', version: 2, exportedAt: '2026-01-01T00:00:00.000Z',
+    schema: 'cc-manager-backup', version: 2, exportedAt: '2026-01-01T00:00:00.000Z',
     cardTypes: store8b.readArray('cards'),
     myCards: [{ id: pg1.id, cardId: pg1.cardId, alias: '持久甲' }, { id: pg2.id, cardId: pg2.cardId, alias: '持久乙' }],
     consumptions: [], benefitRecords: [], billGroups: [], bills: [],

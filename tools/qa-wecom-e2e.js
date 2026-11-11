@@ -111,18 +111,18 @@ async function main() {
   check('C2 截断后 ≤4096 字节', Buffer.byteLength(bigContent) <= 4096, String(Buffer.byteLength(bigContent)));
   check('C3 前缀+标题保留', bigContent.startsWith('前缀｜标题'), bigContent.slice(0, 20));
   // C4: emoji 在完整链路中不撕裂
-  // content = '管卡提醒｜T\n' (18B) + 'a'*4094 (4094B) + '😀'(4B) = 4116B > 4096 → 截到 18+4078=4096（'a'*4078）
+  // content = 'CC-Manager 提醒｜T\n' (18B) + 'a'*4094 (4094B) + '😀'(4B) = 4116B > 4096 → 截到 18+4078=4096（'a'*4078）
   received.length = 0;
   const rEmoji = await notifier.CHANNELS.wecom.send({ webhookKey: 'ok-key' }, 'T', 'a'.repeat(4094) + '😀');
   const emojiContent = JSON.parse(received[0].body).markdown.content;
   check('C4 链路级 emoji 截断不撕裂（emoji 整体丢弃）',
-    rEmoji.ok && Buffer.byteLength(emojiContent) === 4096 && emojiContent.startsWith('管卡提醒｜T\n') && !emojiContent.includes('\uD83D'),
+    rEmoji.ok && Buffer.byteLength(emojiContent) === 4096 && emojiContent.startsWith('CC-Manager 提醒｜T\n') && !emojiContent.includes('\uD83D'),
     String(Buffer.byteLength(emojiContent)));
-  // C5: 空 summaryPrefix → 默认「管卡提醒」
+  // C5: 空 summaryPrefix → 默认「CC-Manager 提醒」
   received.length = 0;
   await notifier.CHANNELS.wecom.send({ webhookKey: 'ok-key', summaryPrefix: '' }, 'T2', 'b');
   const pfx = JSON.parse(received[0].body).markdown.content;
-  check('C5 空 summaryPrefix 用默认前缀', pfx.startsWith('管卡提醒｜T2'), pfx.slice(0, 15));
+  check('C5 空 summaryPrefix 用默认前缀', pfx.startsWith('CC-Manager 提醒｜T2'), pfx.slice(0, 15));
   // C6: 非 0 errcode 判失败
   const rErr = await notifier.CHANNELS.wecom.send({ webhookKey: 'fail-key' }, 'T', 'b');
   check('C6 errcode!=0 判失败且带 errmsg', rErr.ok === false && rErr.error.includes('93000'), JSON.stringify(rErr));

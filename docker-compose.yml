@@ -1,15 +1,15 @@
 services:
-  guanka:
+  cc-manager:
     build: .
-    image: credit-card-manager:1.2.4
-    container_name: credit-card-manager
+    image: cc-manager:1.2.4
+    container_name: cc-manager
     ports:
       # 只绑到宿主机回环：默认仅本机可访问，避免 Docker 的端口映射直接对所有网卡放行
       # （iptables -A DOCKER -j ACCEPT，且会绕过部分宿主机防火墙规则）。
       # 需要在局域网访问时改成 "3000:3000"，并**务必**同时设置下面的 AUTH_TOKEN。
       - "127.0.0.1:3000:3000"
     volumes:
-      - guanka-data:/app/data   # 持卡、消费、权益数据持久化
+      - cc-manager-data:/app/data   # 持卡、消费、权益数据持久化
     environment:
       # 访问令牌：设置后浏览器首次访问需输入该值，之后凭会话 Cookie 免登录。
       # 不设置时服务只允许本机（回环）访问，局域网/公网一律拒绝。
@@ -26,4 +26,4 @@ services:
     restart: unless-stopped
 
 volumes:
-  guanka-data:
+  cc-manager-data:

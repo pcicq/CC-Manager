@@ -22,10 +22,10 @@ const DEFAULT_CONFIG = {
   intervalMinutes: 60,
   lastCheckAt: '',
   channels: {
-    wxpusher: { enabled: false, appToken: '', uids: '', topicIds: '', summaryPrefix: '管卡提醒' },
+    wxpusher: { enabled: false, appToken: '', uids: '', topicIds: '', summaryPrefix: 'CC-Manager 提醒' },
     serverchan: { enabled: false, sendkey: '' },
-    bark: { enabled: false, deviceKey: '', server: 'https://api.day.app', level: 'active', group: '管卡' },
-    wecom: { enabled: false, webhookKey: '', summaryPrefix: '管卡提醒', wechatCompat: false },
+    bark: { enabled: false, deviceKey: '', server: 'https://api.day.app', level: 'active', group: 'CC-Manager' },
+    wecom: { enabled: false, webhookKey: '', summaryPrefix: 'CC-Manager 提醒', wechatCompat: false },
   },
   rules: { feeDays: [30, 7, 1], repayBeforeDays: 3, taskRemainDays: 3, billBeforeDays: 3, billOverdueRemind: 1, assetExpiryDays: 7 },
   sentLog: {},

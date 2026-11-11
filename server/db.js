@@ -42,7 +42,7 @@ class Store {
     } catch (e) { /* 改名失败：至少不阻断启动 */ }
     const msg = name + '.json ' + reason + (moved ? '，已隔离为 ' + path.basename(dst) : '') + '，本次以空数据继续';
     this.warnings.push(msg);
-    console.error('[管卡] ' + msg);
+    console.error('[CC-Manager] ' + msg);
     return moved ? dst : '';
   }
 

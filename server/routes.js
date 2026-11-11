@@ -10,7 +10,7 @@ const D = require('./dates');
 const A = require('./assets');
 
 // 版本号单一事实来源：根 package.json（启动加载一次）。
-// 页脚「管卡 vX.Y.Z」来自 /api/health，此前版本号在 health 与 package.json
+// 页脚「CC-Manager vX.Y.Z」来自 /api/health，此前版本号在 health 与 package.json
 // 双写，发版只改一边就会脱节（页脚显示旧版）。
 let APP_VERSION = '1.0.0';
 try { APP_VERSION = require('../package.json').version || APP_VERSION; } catch (e) { /* Workers 构建产物由 vendor.js 注入字面量 */ }
@@ -211,7 +211,7 @@ function init(s) {
     }
     store.write('cards', cards);
     store.write('meta', Object.assign({}, meta, { seedVersion: SEED_VERSION }));
-    if (added > 0) console.log(`[管卡] 卡种库已合并 ${added} 张新卡，当前共 ${cards.length} 张`);
+    if (added > 0) console.log(`[CC-Manager] 卡种库已合并 ${added} 张新卡，当前共 ${cards.length} 张`);
   }
   // 预热并做类型归一：这些数据集必须都是数组，否则后续 .map/.push/.filter 会抛 TypeError
   store.readArray('mycards');
@@ -246,7 +246,7 @@ function migrateBenefitIds() {
     if (b && b.id) { r.bid = b.id; rChanged++; }
   }
   if (rChanged) store.write('benefits', recs);
-  if (bChanged || rChanged) console.log(`[管卡] 权益稳定 id 迁移完成：权益 ${bChanged} 项、历史记录 ${rChanged} 条`);
+  if (bChanged || rChanged) console.log(`[CC-Manager] 权益稳定 id 迁移完成：权益 ${bChanged} 项、历史记录 ${rChanged} 条`);
 }
 
 function cardKey(c) {
@@ -720,7 +720,7 @@ async function handle(method, pathname, url, body, req) {
     // 卡种只导出「被持卡引用」的，未引用的卡种（含内置种子库）不属于个人数据
     const usedCardIds = new Set(myCards.map((m) => m.cardId));
     const payload = {
-      schema: 'guanka-backup',
+      schema: 'cc-manager-backup',
       version: 2, // v2：新增 memberships / vouchers / voucherBrands / knowledge 四类扩展资产
       exportedAt: now.toISOString(),
       cardTypes: cards.filter((c) => usedCardIds.has(c.id)),
@@ -734,7 +734,7 @@ async function handle(method, pathname, url, body, req) {
       voucherBrands: getVoucherBrands(),
       knowledge: getKnowledge(),
     };
-    const filename = 'guanka-backup-' + U.todayStr() + '.json';
+    const filename = 'cc-manager-backup-' + U.todayStr() + '.json';
     // no-store：备份含个人金融数据，禁止被浏览器/代理/CDN 缓存。
     // body 传预序列化字符串：send() 对字符串直接透传，避免大对象被二次 stringify
     const payloadJson = JSON.stringify(payload);
@@ -751,7 +751,8 @@ async function handle(method, pathname, url, body, req) {
   if (pathname === '/api/mycards/import' && method === 'POST') {
     const b = body && typeof body === 'object' ? body : {};
     const data = b.data && typeof b.data === 'object' ? b.data : b;
-    if (data.schema !== 'guanka-backup') return err('不是有效的管卡备份文件（缺少 schema 标识）');
+    // 兼容改名前的旧备份（schema 为 guanka-backup）：老文件仍可导入，避免升级后数据「消失」
+    if (data.schema !== 'cc-manager-backup' && data.schema !== 'guanka-backup') return err('不是有效的 CC-Manager 备份文件（缺少 schema 标识）');
     if (!Array.isArray(data.myCards)) return err('备份文件缺少 myCards 数据');
     if (data.myCards.length > MAX_IMPORT_CARDS) return err('备份包含 ' + data.myCards.length + ' 张持卡，超出单次导入上限 ' + MAX_IMPORT_CARDS);
     // 明细记录（消费/权益/账单/卡种/组）总条数上限：防止单类缺省时在其余字段塞海量数据
@@ -1956,7 +1957,7 @@ async function handle(method, pathname, url, body, req) {
     store.write('knowledge', list.filter((x) => x.id !== kgMatch[1]));
     return json({ ok: true });
   }
-  // 使用记录：+1 / -1（-1 只撤次数不删流水，与管卡消费撤销语义对齐）
+  // 使用记录：+1 / -1（-1 只撤次数不删流水，与 CC-Manager 消费撤销语义对齐）
   const kgUseMatch = pathname.match(/^\/api\/knowledge\/([^/]+)\/use$/);
   if (kgUseMatch && method === 'POST') {
     const list = getKnowledge();
@@ -2021,7 +2022,7 @@ async function handle(method, pathname, url, body, req) {
     // 知识库
     const kgTotal = kgs.reduce((s, k) => s + (Number(k.price) || 0), 0);
     const kgActive = kgs.filter((k) => k.lifetime || !k.expiry || k.expiry >= U.todayStr()).length;
-    // 信用卡权益估值与核销率：管卡的权益没有「单次价值 value」概念，
+    // 信用卡权益估值与核销率：CC-Manager 的权益没有「单次价值 value」概念，
     // 核销率改为「本周期已用次数 / 总次数」的加权平均（unlimited -1 不计）
     let benUsed = 0, benTotal = 0;
     for (const m of computed) {
@@ -2140,7 +2141,7 @@ async function handle(method, pathname, url, body, req) {
     const cfg = reminder.normalizeConfig(getNotifyRaw());
     const enabled = notifier.enabledChannels(cfg);
     if (!enabled.length) return err('请先启用至少一个提醒通道');
-    const results = await notifier.notifyAll(cfg, '管卡提醒测试', '这是一条来自管卡的**测试提醒**。\n\n- 通道：' + enabled.join('、') + '\n- 时间：' + new Date().toLocaleString('zh-CN'));
+    const results = await notifier.notifyAll(cfg, 'CC-Manager 提醒测试', '这是一条来自 CC-Manager 的**测试提醒**。\n\n- 通道：' + enabled.join('、') + '\n- 时间：' + new Date().toLocaleString('zh-CN'));
     const okCount = results.filter((r) => r.ok).length;
     return json({ ok: okCount > 0, results });
   }
@@ -2165,7 +2166,7 @@ async function handle(method, pathname, url, body, req) {
       ics: text,
       headers: {
         'Content-Type': 'text/calendar; charset=utf-8',
-        'Content-Disposition': 'inline; filename="guanka.ics"',
+        'Content-Disposition': 'inline; filename="cc-manager.ics"',
         'Cache-Control': 'no-store',
       },
     };

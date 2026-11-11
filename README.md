@@ -1,6 +1,6 @@
-# 管卡 — 信用卡管理工具（Docker 版）
+# CC-Manager — 信用卡管理工具（Docker 版）
 
-仿「管卡 v2.4.5」制作的同款软件，运行在 Docker 容器中。维护「卡种数据库」（常见卡的重要信息），
+仿「CC-Manager v2.4.5」制作的同款软件，运行在 Docker 容器中。维护「卡种数据库」（常见卡的重要信息），
 记录「我的持卡」（年费、消费、权益使用），自动判断年费是否达标、即将到期提醒。
 数据保存在 Docker 卷中，重启、升级不丢失；不依赖公网，可完全离线运行。
 
@@ -27,29 +27,23 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t credit-card-manager:1.2.4 .
-docker run -d --name credit-card-manager -p 3000:3000 -v guanka-data:/app/data --restart unless-stopped credit-card-manager:1.2.4
+docker build -t cc-manager:1.2.4 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.2.4
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
 
-## 双版本：Docker 版与 Cloudflare Workers 版
+## 部署形态
 
-本项目有两个部署版本，**业务逻辑完全同源**（约 3500 行业务层零改动复用）：
+本项目以 Docker 容器形态部署（**Node.js 24 容器**），数据落在 Docker 命名卷中：
 
-| | Docker 版（本 README） | Cloudflare Workers 版 |
-|---|---|---|
-| 运行环境 | Node.js 20 容器 | Cloudflare 边缘 |
-| 存储 | JSON 文件 + 卷 | Durable Object Storage |
-| 定时提醒 | 容器常驻进程轮询 | Cron Triggers（每 10 分钟） |
-| 访问控制 | 未设 AUTH_TOKEN 时仅回环 | **必须配置 AUTH_TOKEN** |
-| 数据位置 | 自己机器/NAS 的卷 | Cloudflare 全球边缘 |
-
-- 选 **Docker 版**：数据留在自己机器上，适合 NAS/自建服务器，本文档其余章节均针对它
-- 选 **Workers 版**：无需服务器、全球访问、免维护，但数据存 Cloudflare，且必须设 AUTH_TOKEN
-
-Workers 版的架构说明、部署步骤（`wrangler secret put AUTH_TOKEN` + `npm run deploy`）、
-时区处理、双版本数据互迁（备份导出/导入）详见 **[cloudflare/README.md](cloudflare/README.md)**。
+| 项 | 说明 |
+|---|---|
+| 运行环境 | Node.js 24 容器 |
+| 存储 | JSON 文件 + Docker 命名卷 |
+| 定时提醒 | 容器常驻进程轮询 |
+| 访问控制 | 未设 AUTH_TOKEN 时仅回环 |
+| 数据位置 | 自己机器/NAS 的卷 |
 
 ## 在群晖 NAS 上部署
 
@@ -58,7 +52,7 @@ Workers 版的架构说明、部署步骤（`wrangler secret put AUTH_TOKEN` + `
 
 要点速览：
 
-1. Container Manager（套件中心安装）→ 建目录 `/volume1/docker/credit-card-manager`
+1. Container Manager（套件中心安装）→ 建目录 `/volume1/docker/cc-manager`
 2. 上传源码（`Dockerfile`、`docker-compose.yml`、`server/`、`public/` 必须在**同一层**）→ 新建「项目」
 3. 粘贴本项目 `docker-compose.yml` 内容 → 验证 → 创建并启动 → 访问 `http://群晖IP:3000`
 4. 若改用「绑定目录挂载」，**必须** `chown -R 1000:1000` 数据目录（容器内以非 root 的 node 用户运行）
@@ -102,13 +96,13 @@ Workers 版的架构说明、部署步骤（`wrangler secret put AUTH_TOKEN` + `
 
 ## 数据与备份
 
-- 所有数据在 Docker 命名卷 `guanka-data`（容器内 `/app/data`）中，为 JSON 文件：
+- 所有数据在 Docker 命名卷 `cc-manager-data`（容器内 `/app/data`）中，为 JSON 文件：
   `cards.json`（卡种库）、`mycards.json`（持卡）、`consumptions.json`（消费记录）、
   `benefits.json`（权益记录）、`bills.json`（账单流水）、`billGroups.json`（合并账单组）、
   `notify.json`（提醒配置，仅在配置过时生成）、`settings.json`（主题/排序/折叠状态）。
-- 备份：`docker run --rm -v guanka-data:/data -v %cd%:/backup alpine tar czf /backup/guanka-backup.tar.gz -C /data .`
+- 备份：`docker run --rm -v cc-manager-data:/data -v %cd%:/backup alpine tar czf /backup/cc-manager-backup.tar.gz -C /data .`
   （PowerShell 中 `%cd%` 换成 `$(pwd)` 或绝对路径）
-- **应用内备份（推荐）**：持卡页「备份」按钮下载 `guanka-backup-日期.json`，含持卡/权益/消费/账单/账单组与被引用卡种；
+- **应用内备份（推荐）**：持卡页「备份」按钮下载 `cc-manager-backup-日期.json`，含持卡/权益/消费/账单/账单组与被引用卡种；
   「恢复」按钮选择该 JSON 即可合并或覆盖导入，卡种按 银行+名称+卡组织+等级 自动匹配、缺失自动创建。
   另有 API：`GET /api/mycards/export`（下载）、`POST /api/mycards/import`（body: `{ data, mode: "merge"|"replace" }`）。
 - 恢复：把备份解压到卷对应目录即可；或直接把宿主机目录挂载为卷：
@@ -149,7 +143,7 @@ Workers 版的架构说明、部署步骤（`wrangler secret put AUTH_TOKEN` + `
 
 ```yaml
 services:
-  guanka:
+  cc-manager:
     # ...
     environment:
       - WXPUSHER_APP_TOKEN=AT_xxx
@@ -215,7 +209,7 @@ TRUST_PROXY=1
 | SSRF 防护 | Bark「服务器地址」必须 https 且不得解析到私有/环回/链路本地/保留网段；IP 按**数值**判定（IPv6 各等价写法如 `::ffff:7f00:1` 无法绕过） |
 | 关闭接口 | `POST /api/shutdown` 需鉴权，且拒绝跨站来源 |
 | 登录限速 | 同一 IP 连续 5 次令牌错误则锁定 60 秒 |
-| 请求体上限 | 超过 20MB 返回 **413**（原实现直接断连，客户端只看到连接重置）；Workers 版按 `content-length` 预检对齐同上限 |
+| 请求体上限 | 超过 20MB 返回 **413**（原实现直接断连，客户端只看到连接重置） |
 | 路径穿越 | 静态文件目录逃逸拦截（带路径分隔符比较），畸形 URL 返回 400 且不影响进程存活 |
 
 ## 性能说明
@@ -291,7 +285,7 @@ TRUST_PROXY=1
 - 后端：Node.js 原生 `http` 模块，**零 npm 依赖**（路由、JSON 存储、CSV 解析均为内置实现）
 - 前端：原生 JS SPA + CSS 变量主题，无构建步骤
 - 存储：JSON 文件 + 临时文件原子写入
-- 镜像：`node:20-alpine`，非 root 用户运行，带健康检查
+- 镜像：`node:24-alpine`，非 root 用户运行，带健康检查
 
 ## 本地开发（不起容器）
 

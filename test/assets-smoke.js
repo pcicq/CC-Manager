@@ -143,7 +143,7 @@ async function main() {
   const backupText = await r.text();
   let backup = null;
   try { backup = JSON.parse(backupText); } catch (e) { /* ignore */ }
-  check('备份 schema=guanka-backup', r.status === 200 && backup && backup.schema === 'guanka-backup', backupText.slice(0, 120));
+  check('备份 schema=cc-manager-backup', r.status === 200 && backup && backup.schema === 'cc-manager-backup', backupText.slice(0, 120));
   check('备份 version=2', backup && backup.version === 2, 'version=' + (backup && backup.version));
   check('备份含四类资产', !!(backup && backup.memberships && backup.vouchers && backup.voucherBrands && backup.knowledge), Object.keys(backup || {}).join(','));
 

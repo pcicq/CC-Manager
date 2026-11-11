@@ -83,7 +83,7 @@ async function gh(method, urlPath, body) {
           Authorization: 'Bearer ' + TOKEN,
           Accept: 'application/vnd.github+json',
           'Content-Type': 'application/json',
-          'User-Agent': 'guanka-publish',
+          'User-Agent': 'cc-manager-publish',
         },
         body: body ? JSON.stringify(body) : undefined,
       });
@@ -165,7 +165,7 @@ async function main() {
 
   await gh('PATCH', base + '/git/refs/heads/main', { sha: c1, force: false });
   console.log('\n✓ main → ' + c1 + '（fast-forward）');
-  console.log('✓ 完成: https://github.com/folkson/credit-card-manager-docker');
+  console.log('✓ 完成: https://github.com/folkson/cc-manager');
 }
 
 main().catch((e) => { console.error('失败:', e.message); process.exit(1); });

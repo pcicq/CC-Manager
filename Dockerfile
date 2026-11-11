@@ -1,5 +1,5 @@
-# 管卡 Docker 版 — 单阶段构建，零 npm 依赖
-FROM node:20-alpine
+# CC-Manager Docker 版 — 单阶段构建，零 npm 依赖
+FROM node:24-alpine
 
 WORKDIR /app
 

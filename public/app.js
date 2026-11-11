@@ -1,5 +1,5 @@
 /* ============================================================
- * 管卡 — 信用卡管理工具 前端 SPA
+ * CC-Manager — 信用卡管理工具 前端 SPA
  * 数据全部来自 /api，无构建步骤，原生 ES2018+
  * ============================================================ */
 'use strict';
@@ -184,7 +184,7 @@ async function fillVersion() {
   if (!el) return;
   try {
     const h = await api('/api/health');
-    el.textContent = '管卡 v' + (h.version || '1.0.0');
+    el.textContent = 'CC-Manager v' + (h.version || '1.0.0');
   } catch (e) { /* 拉不到就保留占位文本，不阻塞启动 */ }
 }
 
@@ -685,7 +685,7 @@ async function exportBackup() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = (m && m[1]) || 'guanka-backup.json';
+    a.download = (m && m[1]) || 'cc-manager-backup.json';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -699,7 +699,7 @@ async function exportBackup() {
 // ---------- 持卡备份：恢复（JSON 导入，merge / replace 两种模式） ----------
 function openBackupImportModal() {
   openModal('<div class="modal-title">从备份恢复持卡</div>',
-    '<div style="font-size:12px;color:var(--text-2);margin-bottom:10px">支持本应用导出的备份 JSON 文件（guanka-backup-*.json）。' +
+    '<div style="font-size:12px;color:var(--text-2);margin-bottom:10px">支持本应用导出的备份 JSON 文件（cc-manager-backup-*.json）。' +
     '<br>恢复时会自动匹配卡种库（银行+名称+卡组织+卡等级），匹配不上的卡种会自动创建。</div>' +
     '<div class="field" style="margin-bottom:10px"><label>选择备份文件</label><input type="file" id="backup-file" accept=".json,application/json"></div>' +
     '<div class="field" style="margin-bottom:10px"><label>恢复方式</label>' +
@@ -755,7 +755,7 @@ function openBackupImportModal() {
 // ---------- 云同步（GitHub Gist）—— 改造自 benefit-tracker 同款方案 ----------
 // 数据经 AES-GCM 端到端加密后存入你的「私密 Gist」；两端填相同
 // GitHub Token + 同步密码即可共享（Gist ID 首次上传自动生成）。
-// 纯前端直连 GitHub API，Docker 版 / Workers 版行为完全一致，服务端零改动。
+// 纯前端直连 GitHub API，服务端零改动。
 //
 // 安全阀（防数据丢失）：开启同步后必须先完成一次云端校验/恢复（_restored=true）
 // 才允许自动上传。否则「本地空数据 + 云端有备份」时一次防抖上传就会把云端备份
@@ -771,7 +771,9 @@ const SYNC = {
   _skipNextPush: false, // 从云端恢复导入后跳过一次冗余回传
 };
 const GH_API = 'https://api.github.com';
-const SYNC_FILE = 'guanka-sync.json';
+const SYNC_FILE = 'cc-manager-sync.json';
+// 改名前的旧同步文件名：读取时兼容，避免升级后云端备份读不到（拉取按旧名兜底）
+const SYNC_FILE_LEGACY = 'guanka-sync.json';
 
 function localHasData() {
   return !!(state.myCards.length || state.memberships.length || state.vouchers.length || state.knowledge.length);
@@ -843,7 +845,7 @@ async function syncInit() {
   if (!SYNC.token) throw new Error('未填写 GitHub Token');
   SYNC.ready = true;
 }
-// 拉取当前全量备份（guanka-backup v2 JSON）后加密推送
+// 拉取当前全量备份（cc-manager-backup v2 JSON）后加密推送
 async function syncPush() {
   if (!SYNC.on || !SYNC.token) return;
   if (SYNC._pushing) return SYNC._pushing; // 并发去重：防抖上传与手动上传重叠时复用同一次推送
@@ -861,13 +863,15 @@ async function syncPush() {
         if (!SYNC.gistId) {
           const created = await ghReq('/gists', {
             method: 'POST',
-            body: JSON.stringify({ public: false, description: '管卡 · 同步备份', files: { [SYNC_FILE]: { content: blob } } }),
+            body: JSON.stringify({ public: false, description: 'CC-Manager · 同步备份', files: { [SYNC_FILE]: { content: blob } } }),
           });
           SYNC.gistId = created.id;
           try { localStorage.setItem('ghGistId', SYNC.gistId); } catch (e) {}
           break;
         }
         try {
+          // 只写新文件名；不主动传旧名 null 删文件——GitHub 对「删除不存在的文件」返回 422，
+          // 会把整个上传打挂。旧名残留只是 Gist 里一个孤儿文件，读取时已被新名优先覆盖。
           await ghReq('/gists/' + SYNC.gistId, {
             method: 'PATCH',
             body: JSON.stringify({ files: { [SYNC_FILE]: { content: blob } } }),
@@ -909,7 +913,9 @@ async function syncPull() {
     }
     throw e;
   }
-  const f = g.files && g.files[SYNC_FILE];
+  // 新名优先；读不到时回退旧名（改名前的 Gist 里存的是 guanka-sync.json）
+  const files = g.files || {};
+  const f = files[SYNC_FILE] || files[SYNC_FILE_LEGACY];
   if (!f || !f.content) return null;
   try {
     return await syncDecrypt(f.content, pass);
@@ -1151,13 +1157,13 @@ function notifyModalHtml(cfg) {
   return (
     '<label class="switch-row"><input type="checkbox" id="n-enabled"' + (cfg.enabled ? ' checked' : '') + '> <b>启用提醒</b>（容器常驻进程定时检查，无需 cron）</label>' +
     ch('wxpusher', 'WxPusher', '微信推送：wxpusher 后台获取 appToken，UID 为接收用户',
-      [['appToken', 'appToken', 'password', 'AT_xxx'], ['uids', 'UID（多个用逗号分隔）', 'text', 'UID_xxx'], ['topicIds', '主题ID（可选）', 'text', ''], ['summaryPrefix', '消息前缀', 'text', '管卡提醒']]) +
+      [['appToken', 'appToken', 'password', 'AT_xxx'], ['uids', 'UID（多个用逗号分隔）', 'text', 'UID_xxx'], ['topicIds', '主题ID（可选）', 'text', ''], ['summaryPrefix', '消息前缀', 'text', 'CC-Manager 提醒']]) +
     ch('serverchan', 'Server酱³', '微信/多端推送：sct.ftqq.com 获取 SendKey（SCT/SCU 开头）',
       [['sendkey', 'SendKey', 'password', 'SCTxxxxx']]) +
     ch('bark', 'Bark', 'iOS 推送：Bark App 中复制 deviceKey（自建服务可改服务器地址）',
-      [['deviceKey', 'deviceKey', 'password', ''], ['server', '服务器地址', 'text', 'https://api.day.app'], ['level', '推送级别', 'text', 'active'], ['group', '分组', 'text', '管卡']]) +
+      [['deviceKey', 'deviceKey', 'password', ''], ['server', '服务器地址', 'text', 'https://api.day.app'], ['level', '推送级别', 'text', 'active'], ['group', '分组', 'text', 'CC-Manager']]) +
     ch('wecom', '企业微信消息推送', '企业微信「消息推送」（原群机器人）：群聊右上角 →消息推送→ 添加/查看 → 复制 Webhook 地址的 key 参数',
-      [['webhookKey', 'Webhook Key', 'password', ''], ['summaryPrefix', '消息前缀', 'text', '管卡提醒']],
+      [['webhookKey', 'Webhook Key', 'password', ''], ['summaryPrefix', '消息前缀', 'text', 'CC-Manager 提醒']],
       '<div class="field full"><label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;font-weight:400;cursor:pointer"><input type="checkbox" id="nc-wecom-wechatCompat" style="width:16px;height:16px"' + (c.wecom && c.wecom.wechatCompat ? ' checked' : '') + '> <span>微信兼容模式</span></label></div>') +
     '<div class="notify-rules"><h4>提醒规则</h4><div class="form-grid">' +
     field('年费提前提醒天数（逗号分隔）', '<input id="n-feeDays" value="' + esc((cfg.rules.feeDays || []).join(',')) + '" placeholder="30,7,1">') +

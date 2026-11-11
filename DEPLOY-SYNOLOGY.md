@@ -1,7 +1,7 @@
-# 在群晖（Synology）NAS 上部署「管卡」— 局域网访问版
+# 在群晖（Synology）NAS 上部署「CC-Manager」— 局域网访问版
 
 本文档面向 Synology DSM 7.2+，目标：**在群晖上跑起来，并让家里局域网的手机/电脑都能访问**。
-项目自带 `Dockerfile`，**镜像在 NAS 上本地构建**（无需 Docker Hub 业务镜像，仅首次构建需联网拉取 `node:20-alpine` 基础镜像）。
+项目自带 `Dockerfile`，**镜像在 NAS 上本地构建**（无需 Docker Hub 业务镜像，仅首次构建需联网拉取 `node:24-alpine` 基础镜像）。
 
 > 说明：`docker-compose.yml` 用的是 `build: .`，部署时必须把**完整源码**放到 NAS 上，
 > 不能只拿一个 compose 文件。项目零 npm 依赖，构建很快。
@@ -12,11 +12,11 @@
 
 | 项目 | 值 | 说明 |
 |------|-----|------|
-| 服务名 / 容器名 | `guanka` / `credit-card-manager` | compose 中已固定 |
+| 服务名 / 容器名 | `cc-manager` / `cc-manager` | compose 中已固定 |
 | 访问端口 | `3000` | 群晖自身占用 5000/5001/80/443，3000 通常空闲 |
-| 数据位置 | Docker 命名卷 `guanka-data` → 容器内 `/app/data` | **不要**随意删除该卷 |
-| 命名卷落盘位置 | `/volume1/@docker/volumes/guanka-data/_data/` | 用 `sudo docker volume inspect guanka-data` 查 `Mountpoint` 最准 |
-| 建议源码目录 | `/volume1/docker/credit-card-manager` | 群晖 Docker 的标准存放位置 |
+| 数据位置 | Docker 命名卷 `cc-manager-data` → 容器内 `/app/data` | **不要**随意删除该卷 |
+| 命名卷落盘位置 | `/volume1/@docker/volumes/cc-manager-data/_data/` | 用 `sudo docker volume inspect cc-manager-data` 查 `Mountpoint` 最准 |
+| 建议源码目录 | `/volume1/docker/cc-manager` | 群晖 Docker 的标准存放位置 |
 | 运行用户 | `node`（uid 1000，非 root） | 绑定目录挂载时必须给 1000 权限，见 §5 |
 | 首次启动 | 自动写入 83 张卡种库示例数据 | 无需任何人工配置 |
 | 重启策略 | `unless-stopped` | NAS 重启后容器自动拉起 |
@@ -24,7 +24,7 @@
 **需要准备的源码文件（一个都不能少）**：
 
 ```
-credit-card-manager/
+cc-manager/
 ├── Dockerfile              ← 构建必需
 ├── docker-compose.yml      ← 构建必需
 ├── package.json            ← 构建必需
@@ -53,13 +53,13 @@ credit-card-manager/
 
 1. 打开 File Station → 进入 `docker` 共享文件夹
    （若没有：控制面板 → 共享文件夹 → 新增 → 名称填 `docker`）
-2. 在 `docker` 下新建文件夹 `credit-card-manager`
-3. 最终路径为：`/volume1/docker/credit-card-manager`
+2. 在 `docker` 下新建文件夹 `cc-manager`
+3. 最终路径为：`/volume1/docker/cc-manager`
 
 命令行等价操作（需先开 SSH）：
 
 ```bash
-sudo mkdir -p /volume1/docker/credit-card-manager
+sudo mkdir -p /volume1/docker/cc-manager
 ```
 
 ### 1.3 开启 SSH（推荐，后面多条命令要用）
@@ -80,11 +80,11 @@ ssh 你的群晖用户名@群晖IP
 ### 方式 A：File Station 上传（纯图形界面）
 
 1. 在本地把项目打包成 zip（**不含** `data/`、`.git/`、`node_modules/`）
-2. File Station → 进入 `/volume1/docker/credit-card-manager`
+2. File Station → 进入 `/volume1/docker/cc-manager`
 3. 点「上传」→「上传 - 覆盖」，把 zip 传上去
 4. 右键 zip → **解压缩到当前文件夹**
 5. 确认目录结构：`Dockerfile`、`docker-compose.yml`、`server/`、`public/` 都在**这一层**
-   （不要多套一层 `credit-card-manager/credit-card-manager/`）
+   （不要多套一层 `cc-manager/cc-manager/`）
 
 > 这一步是最常见的翻车点：解压后多了一层同名目录，导致 `build: .` 找不到 `Dockerfile`。
 
@@ -93,8 +93,8 @@ ssh 你的群晖用户名@群晖IP
 ```bash
 ssh 群晖用户名@群晖IP
 cd /volume1/docker
-sudo git clone https://github.com/folkson/credit-card-manager-docker.git credit-card-manager
-ls /volume1/docker/credit-card-manager   # 确认 Dockerfile、docker-compose.yml 就在这一层
+sudo git clone https://github.com/folkson/cc-manager.git cc-manager
+ls /volume1/docker/cc-manager   # 确认 Dockerfile、docker-compose.yml 就在这一层
 ```
 
 > 仓库若为 private，先在 NAS 上配好凭据或改用方式 A。
@@ -120,18 +120,18 @@ head -c 32 /dev/urandom | base64
 
    | 字段 | 填写内容 |
    |------|---------|
-   | 项目名称 | `credit-card-manager` |
-   | 路径 | 选择 `/volume1/docker/credit-card-manager` |
+   | 项目名称 | `cc-manager` |
+   | 路径 | 选择 `/volume1/docker/cc-manager` |
    | 来源 | 选 **创建 docker-compose.yml** |
 
 3. 在编辑框里粘贴（**局域网访问版**）：
 
    ```yaml
    services:
-     guanka:
+     cc-manager:
        build: .
-       image: credit-card-manager:1.2.4
-       container_name: credit-card-manager
+       image: cc-manager:1.2.4
+       container_name: cc-manager
        ports:
          - "3000:3000"          # 局域网访问：绑所有网卡；想仅本机用改回 "127.0.0.1:3000:3000"
        environment:
@@ -139,11 +139,11 @@ head -c 32 /dev/urandom | base64
          TRUST_PROXY: ${TRUST_PROXY:-0}   # 反代部署设 1（须与 AUTH_TOKEN 成对，见 §10）
          TRUST_HTTPS: ${TRUST_HTTPS:-0}
        volumes:
-         - guanka-data:/app/data
+         - cc-manager-data:/app/data
        restart: unless-stopped
 
    volumes:
-     guanka-data:
+     cc-manager-data:
    ```
 
 4. 点 **下一步** → 在 **环境** 标签页（或「环境变量」设置处）添加变量：
@@ -152,11 +152,11 @@ head -c 32 /dev/urandom | base64
    |--------|-----|
    | `AUTH_TOKEN` | §3.1 生成的口令 |
 
-   > 也可以改用 `.env` 文件：在 `/volume1/docker/credit-card-manager/` 下新建 `.env`，
+   > 也可以改用 `.env` 文件：在 `/volume1/docker/cc-manager/` 下新建 `.env`，
    > 内容一行：`AUTH_TOKEN=刚才生成的口令`。compose 会自动读取。两种方式二选一。
 
 5. 勾选 **创建项目后立即启动** → 点 **完成**
-6. 首屏显示构建进度（拉取 `node:20-alpine` + 构建镜像），**约 1～3 分钟**属正常
+6. 首屏显示构建进度（拉取 `node:24-alpine` + 构建镜像），**约 1～3 分钟**属正常
 7. 项目状态变为 **运行中** 即完成
 
 > 若报 `Bind mount failed`：回到 §1.2 检查路径是否真实存在、是否拼错。
@@ -164,7 +164,7 @@ head -c 32 /dev/urandom | base64
 ### 3.3 用命令行方式部署（等价，二选一）
 
 ```bash
-cd /volume1/docker/credit-card-manager
+cd /volume1/docker/cc-manager
 
 # 1) 写 .env（把输出粘贴进去；走反代对外时再追加 TRUST_PROXY=1 一行，见 §10）
 echo "AUTH_TOKEN=$(head -c 32 /dev/urandom | base64)" | sudo tee .env > /dev/null
@@ -176,7 +176,7 @@ sudo docker compose up -d
 sudo docker compose logs -f
 
 # 4) 确认容器在跑
-sudo docker ps --filter name=credit-card-manager
+sudo docker ps --filter name=cc-manager
 ```
 
 预期 `STATUS` 为 `Up ... (healthy)`——镜像内置了 `HEALTHCHECK`，启动约 30 秒后从 `Up` 变为 `Up (healthy)`。
@@ -228,7 +228,7 @@ sudo docker compose up -d --build     # 更新代码后重新构建
 
 ### 方案一（默认，推荐）：命名卷
 
-compose 里 `volumes: - guanka-data:/app/data` 就是命名卷，**无需任何权限配置**，
+compose 里 `volumes: - cc-manager-data:/app/data` 就是命名卷，**无需任何权限配置**，
 容器内 `node` 用户对卷有完整读写权限。备份、升级都最省心，**建议保持默认**。
 
 ### 方案二：绑定到可见目录（想直接用 File Station 看/改 JSON 时）
@@ -237,15 +237,15 @@ compose 里 `volumes: - guanka-data:/app/data` 就是命名卷，**无需任何�
 
 ```yaml
     volumes:
-      - /volume1/docker/credit-card-manager/data:/app/data
+      - /volume1/docker/cc-manager/data:/app/data
 ```
 
 > ⚠️ **必须先建目录并改权限**，否则容器启动即报 `EACCES: permission denied`：
 
 ```bash
-sudo mkdir -p /volume1/docker/credit-card-manager/data
-sudo chown -R 1000:1000 /volume1/docker/credit-card-manager/data
-sudo chmod 755 /volume1/docker/credit-card-manager/data
+sudo mkdir -p /volume1/docker/cc-manager/data
+sudo chown -R 1000:1000 /volume1/docker/cc-manager/data
+sudo chmod 755 /volume1/docker/cc-manager/data
 ```
 
 `1000` 就是容器内 `node` 用户的 uid。群晖用 File Station 建的目录属主默认是 `admin`（uid 1026），
@@ -310,7 +310,7 @@ sudo chmod 755 /volume1/docker/credit-card-manager/data
 提醒功能由容器内常驻进程定时检查，**不需要群晖的计划任务 / crontab**。
 
 进入网页 → 顶栏 🔔 → 配置 **WxPusher / Server酱³ / Bark** 任一即可，配置会存进卷里的
-`notify.json`。若不想明文存盘，改用环境变量——在 compose 的 `guanka:` 下加：
+`notify.json`。若不想明文存盘，改用环境变量——在 compose 的 `cc-manager:` 下加：
 
 ```yaml
     environment:
@@ -332,11 +332,11 @@ sudo chmod 755 /volume1/docker/credit-card-manager/data
 sudo mkdir -p /volume1/docker/backup
 
 # 直拷法（推荐，命名卷在宿主机上就是普通目录，不依赖任何镜像）
-sudo cp -a /volume1/@docker/volumes/guanka-data/_data/. /volume1/docker/backup/guanka-$(date +%Y%m%d)/
+sudo cp -a /volume1/@docker/volumes/cc-manager-data/_data/. /volume1/docker/backup/cc-manager-$(date +%Y%m%d)/
 ```
 
 也可以在网页上直接备份：**我的持卡**页 → **备份** → 下载
-`guanka-backup-日期.json`（含持卡、消费、权益、账单、账单组，不含提醒配置）。
+`cc-manager-backup-日期.json`（含持卡、消费、权益、账单、账单组，不含提醒配置）。
 
 ### 8.2 恢复
 
@@ -345,7 +345,7 @@ sudo cp -a /volume1/@docker/volumes/guanka-data/_data/. /volume1/docker/backup/g
 ```bash
 # 方式一：文件级恢复（整卷回滚）
 sudo docker compose down
-sudo cp -a /volume1/docker/backup/guanka-20261014/. /volume1/@docker/volumes/guanka-data/_data/
+sudo cp -a /volume1/docker/backup/cc-manager-20261014/. /volume1/@docker/volumes/cc-manager-data/_data/
 sudo docker compose up -d
 ```
 
@@ -355,13 +355,41 @@ sudo docker compose up -d
 ### 8.3 升级代码
 
 ```bash
-cd /volume1/docker/credit-card-manager
+cd /volume1/docker/cc-manager
 sudo git pull                        # 方式 B 安装的用 git；zip 安装的重新上传覆盖
 sudo docker compose up -d --build    # 重新构建并替换容器
 sudo docker compose logs -f          # 确认正常
 ```
 
 数据在命名卷里，**升级不会丢数据**。卡种库若有新增，启动时自动合并（按四元组去重）。
+
+### 8.4 从旧版本升级（数据卷改名迁移）
+
+项目改名后，命名卷由 `guanka-data` 改为 `cc-manager-data`。**新卷是空的**，直接启动会看不到
+旧数据，需先迁移（一次性操作）：
+
+```bash
+cd /volume1/docker/cc-manager
+sudo docker compose down
+
+# 把旧卷的数据拷进新卷
+sudo docker volume create cc-manager-data
+sudo docker run --rm \
+  -v guanka-data:/from -v cc-manager-data:/to \
+  alpine sh -c "cp -a /from/. /to/"
+
+sudo docker compose up -d
+sudo docker compose logs -f    # 确认正常
+```
+
+确认新实例数据无误后，可删除旧卷释放空间（**不可恢复，务必先验证**）：
+
+```bash
+sudo docker volume rm guanka-data
+```
+
+> 不想迁移也行：进入网页「我的持卡」→ **备份** 下载 JSON → 部署新版本后用 **恢复** 导入。
+> 这条路更稳，但备份文件不含提醒配置（`notify.json`），通道参数需在新实例里重填。
 
 ---
 
@@ -372,17 +400,17 @@ sudo docker compose logs -f          # 确认正常
 在任意装了 Docker 的电脑上构建并导出：
 
 ```bash
-docker build -t credit-card-manager:1.2.4 .
-docker save credit-card-manager:1.2.4 | gzip > credit-card-manager-1.2.4.tar.gz
+docker build -t cc-manager:1.2.4 .
+docker save cc-manager:1.2.4 | gzip > cc-manager-1.2.4.tar.gz
 ```
 
 把 tar.gz 传到 NAS，然后：
 
 ```bash
-sudo gunzip -c credit-card-manager-1.2.4.tar.gz | sudo docker load
+sudo gunzip -c cc-manager-1.2.4.tar.gz | sudo docker load
 ```
 
-此时把 compose 的 `build: .` 一行**删掉**（保留 `image: credit-card-manager:1.2.4`），
+此时把 compose 的 `build: .` 一行**删掉**（保留 `image: cc-manager:1.2.4`），
 再 `sudo docker compose up -d` 即可（不再需要源码）。
 
 > 注意架构一致：群晖绝大多数机型是 `x86_64`，少数 ARM 机型是 `arm64`/`armv7`。
@@ -410,7 +438,7 @@ sudo gunzip -c credit-card-manager-1.2.4.tar.gz | sudo docker load
 ## 11. 一键检查清单
 
 - [ ] Container Manager 已安装
-- [ ] `/volume1/docker/credit-card-manager` 目录已创建，源码已就位（Dockerfile/compose/server/public 同层）
+- [ ] `/volume1/docker/cc-manager` 目录已创建，源码已就位（Dockerfile/compose/server/public 同层）
 - [ ] 已生成并配置 `AUTH_TOKEN`（§3.1 / §3.2 第 4 步）
 - [ ] compose 的 `ports` 为 `"3000:3000"`（局域网访问版）
 - [ ] 未上传本地 `data/` 目录
@@ -418,6 +446,6 @@ sudo gunzip -c credit-card-manager-1.2.4.tar.gz | sudo docker load
 - [ ] **局域网另一台设备**打开 `http://群晖IP:3000`，输入令牌能进首页
 - [ ] 卡种库有 83 张卡
 - [ ] CSV 卡种导入测试通过（先用模板里的 4 行示例试一遍）
-- [ ] 数据落盘确认：`/volume1/@docker/volumes/guanka-data/_data/` 下有 JSON 文件
+- [ ] 数据落盘确认：`/volume1/@docker/volumes/cc-manager-data/_data/` 下有 JSON 文件
 - [ ] 已做一次备份（网页备份或直拷法）
 - [ ] （如用绑定挂载）已 `chown 1000:1000` 数据目录

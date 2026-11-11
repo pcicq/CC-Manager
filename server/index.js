@@ -24,7 +24,7 @@ routes.init(store);
 // 「仅回环放行」模式实际拦截不到任何外部请求（公网流量经反代进来都带本机源地址），
 // 必须拒绝启动，防止静默降级为公网裸奔。
 if (auth.TRUST_PROXY && !auth.authEnabled()) {
-  console.error('[管卡] 启动被拒绝：TRUST_PROXY=1 要求必须设置 AUTH_TOKEN。' +
+  console.error('[CC-Manager] 启动被拒绝：TRUST_PROXY=1 要求必须设置 AUTH_TOKEN。' +
     '反代部署下「未设令牌仅回环」模式无法生效（外部请求经代理进来源地址均为本机）。' +
     '请设置 AUTH_TOKEN，或去掉 TRUST_PROXY 仅本机直连使用。');
   process.exit(1);
@@ -38,8 +38,8 @@ function crashLog(kind, e) {
       '[' + new Date().toISOString() + '] ' + kind + ': ' + ((e && (e.stack || e.message)) || e) + '\n');
   } catch (_) { /* 忽略日志写入失败 */ }
 }
-process.on('uncaughtException', (e) => { crashLog('uncaughtException', e); console.error('[管卡] 未捕获异常，服务退出:', e); process.exit(1); });
-process.on('unhandledRejection', (e) => { crashLog('unhandledRejection', e); console.error('[管卡] 未处理的 Promise 拒绝，服务退出:', e); process.exit(1); });
+process.on('uncaughtException', (e) => { crashLog('uncaughtException', e); console.error('[CC-Manager] 未捕获异常，服务退出:', e); process.exit(1); });
+process.on('unhandledRejection', (e) => { crashLog('unhandledRejection', e); console.error('[CC-Manager] 未处理的 Promise 拒绝，服务退出:', e); process.exit(1); });
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -282,8 +282,8 @@ const server = http.createServer(async (req, res) => {
       const result = await routes.handle(req.method, pathname, urlObj, body, req);
       if (result === undefined) { send(res, 404, { error: 'Not found' }); return; }
       if (result.shutdown) {
-        send(res, 200, { ok: true, msg: '管卡服务正在安全退出…' });
-        console.log('[管卡] 收到退出指令，数据已安全保存，正在停止服务…');
+        send(res, 200, { ok: true, msg: 'CC-Manager 服务正在安全退出…' });
+        console.log('[CC-Manager] 收到退出指令，数据已安全保存，正在停止服务…');
         setTimeout(() => {
           server.close(() => process.exit(0));
           setTimeout(() => process.exit(0), 1500).unref();
@@ -307,7 +307,7 @@ const server = http.createServer(async (req, res) => {
     }
     serveStatic(req, res, pathname);
   } catch (e) {
-    console.error('[管卡] 请求处理错误:', e);
+    console.error('[CC-Manager] 请求处理错误:', e);
     if (!res.headersSent) send(res, e.status || 500, { error: e.message || '服务器内部错误' });
   }
 });
@@ -315,7 +315,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   const cards = store.read('cards', []);
   console.log('============================================');
-  console.log('  管卡 — 信用卡管理工具（Docker 版）已启动');
+  console.log('  CC-Manager — 信用卡管理工具（Docker 版）已启动');
   console.log('  访问地址: http://localhost:' + PORT);
   console.log('  数据目录: ' + DATA_DIR + '（卡种库 ' + cards.length + ' 张）');
   if (auth.authEnabled()) {
@@ -337,15 +337,15 @@ function startNotifyScheduler() {
     try {
       const out = await routes.runNotifyChecks(false);
       if (out && !out.skipped && out.sent > 0) {
-        console.log('[管卡] 提醒检查完成：待提醒 %d 项，已推送 %d 项', out.checked || 0, out.sent || 0);
+        console.log('[CC-Manager] 提醒检查完成：待提醒 %d 项，已推送 %d 项', out.checked || 0, out.sent || 0);
       }
     } catch (e) {
-      console.error('[管卡] 提醒检查失败:', e && e.message ? e.message : e);
+      console.error('[CC-Manager] 提醒检查失败:', e && e.message ? e.message : e);
     }
   };
   setTimeout(tick, 15000); // 启动后先跑一次（首次 lastCheckAt 为空，会立即检查）
   setInterval(tick, 10 * 60 * 1000).unref();
 }
 
-process.on('SIGTERM', () => { console.log('[管卡] 收到 SIGTERM，退出'); process.exit(0); });
-process.on('SIGINT', () => { console.log('[管卡] 收到 SIGINT，退出'); process.exit(0); });
+process.on('SIGTERM', () => { console.log('[CC-Manager] 收到 SIGTERM，退出'); process.exit(0); });
+process.on('SIGINT', () => { console.log('[CC-Manager] 收到 SIGINT，退出'); process.exit(0); });

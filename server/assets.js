@@ -1,7 +1,7 @@
 'use strict';
 
 /* ============================================================
- * 管卡 — 扩展资产模块（移植自 Benefit Tracker）
+ * CC-Manager — 扩展资产模块（移植自 Benefit Tracker）
  *
  * 三类独立资产 + 商家目录：
  *   memberships   会员卡/储值卡（储值型按余额、按次型按次数，附流水）
@@ -212,7 +212,7 @@ function voucherRemaining(v) { return v.mode === 'amount' ? (Number(v.balance) |
 
 function membershipRemaining(m) { return m.mode === 'amount' ? (Number(m.balance) || 0) : ((Number(m.totalUses) || 0) - (Number(m.usedUses) || 0)); }
 
-// 距到期天数（expiry 为空返回 null）；与管卡「日期字符串直接比较」风格一致
+// 距到期天数（expiry 为空返回 null）；与 CC-Manager「日期字符串直接比较」风格一致
 function daysLeftOf(dateStr, now) {
   if (!dateStr) return null;
   const t = new Date(dateStr + 'T00:00:00');

@@ -80,7 +80,7 @@ function stopServer(child) {
 // —— 构造一份合理的备份 ——
 function makeBackup(over) {
   return Object.assign({
-    schema: 'guanka-backup',
+    schema: 'cc-manager-backup',
     version: 1,
     exportedAt: '2026-10-14T08:00:00.000Z',
     cardTypes: [{
@@ -124,8 +124,8 @@ async function main() {
     {
       const r = await req('GET', '/api/mycards/export');
       check('导出返回 200', r.status === 200, r.status + ' ' + r.text.slice(0, 120));
-      check('Content-Disposition 带 guanka-backup 文件名', /guanka-backup-\d{4}-\d{2}-\d{2}\.json/.test(r.headers['content-disposition'] || ''), r.headers['content-disposition']);
-      check('空库 schema 正确', r.json && r.json.schema === 'guanka-backup', JSON.stringify(r.json).slice(0, 100));
+      check('Content-Disposition 带 cc-manager-backup 文件名', /cc-manager-backup-\d{4}-\d{2}-\d{2}\.json/.test(r.headers['content-disposition'] || ''), r.headers['content-disposition']);
+      check('空库 schema 正确', r.json && r.json.schema === 'cc-manager-backup', JSON.stringify(r.json).slice(0, 100));
       check('空库 myCards 为数组', r.json && Array.isArray(r.json.myCards) && r.json.myCards.length === 0, JSON.stringify(r.json && r.json.myCards));
     }
 
@@ -194,7 +194,7 @@ async function main() {
     {
       let r = await req('POST', '/api/mycards/import', { data: { foo: 1 }, mode: 'merge' });
       check('缺 schema 拒绝', r.status === 400 && /schema/.test(r.json.error), r.text.slice(0, 100));
-      r = await req('POST', '/api/mycards/import', { data: { schema: 'guanka-backup', myCards: 'not-array' }, mode: 'merge' });
+      r = await req('POST', '/api/mycards/import', { data: { schema: 'cc-manager-backup', myCards: 'not-array' }, mode: 'merge' });
       check('myCards 非数组拒绝', r.status === 400, r.text.slice(0, 100));
       r = await req('POST', '/api/mycards/import', { data: makeBackup({ myCards: [] }), mode: 'merge' });
       check('无可导入持卡拒绝', r.status === 400 && /可导入/.test(r.json.error), r.text.slice(0, 120));

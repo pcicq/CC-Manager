@@ -66,9 +66,9 @@ const mockFetch = async (url, opts) => {
   return respond(404, { message: 'Not Found' });
 };
 
-// mock 管卡后端 /api/mycards/export 与 /api/mycards/import
+// mock CC-Manager 后端 /api/mycards/export 与 /api/mycards/import
 const backupSample = {
-  schema: 'guanka-backup', version: 2, exportedAt: '2026-10-17T08:00:00.000Z',
+  schema: 'cc-manager-backup', version: 2, exportedAt: '2026-10-17T08:00:00.000Z',
   cardTypes: [{ id: 'c1', bank: '招商银行', name: '经典白' }],
   myCards: [{ id: 'm1', cardId: 'c1', note: '测试卡' }],
   consumptions: [], benefitRecords: [], billGroups: [], bills: [],
@@ -80,7 +80,7 @@ const appFetch = async (url) => {
   if (url === '/api/mycards/import') return { ok: true, status: 200, json: async () => { return { importedCards: 1 }; } };
   return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
 };
-// fetch 分发：github.com 开头走 mock GH，其余走 mock 管卡后端
+// fetch 分发：github.com 开头走 mock GH，其余走 mock CC-Manager 后端
 const fetchDispatch = (url, opts) => (String(url).indexOf('https://api.github.com') === 0 ? mockFetch(url, opts) : appFetch(url, opts));
 
 // 检查 _skipNextPush 是否被 scheduleSyncPush 消费
@@ -117,7 +117,7 @@ async function main() {
   ok(typeof enc === 'string' && enc.length > 100, '密文为 base64 字符串（' + enc.length + ' chars）');
   ok(!enc.includes('招商银行'), '密文中不含明文关键词');
   const dec = await vm.runInContext('syncDecrypt(' + JSON.stringify(enc) + ', "test-pass-123")', ctx);
-  ok(dec.schema === 'guanka-backup' && dec.myCards.length === 1, '解密还原出原始备份对象');
+  ok(dec.schema === 'cc-manager-backup' && dec.myCards.length === 1, '解密还原出原始备份对象');
   ok(dec.myCards[0].note === '测试卡', '解密内容字段一致');
   // 相同数据两次加密产生不同密文（随机 salt+iv）
   const enc2 = await vm.runInContext('syncEncrypt(' + JSON.stringify(backupSample) + ', "test-pass-123")', ctx);
@@ -140,11 +140,11 @@ async function main() {
   await vm.runInContext('(async () => syncPush())()', ctx);
   const postCall = ghCallLog.find((c) => c.method === 'POST');
   ok(!!postCall, '无 gistId 时 POST /gists 创建新 Gist');
-  ok(gistStore.files['guanka-sync.json'] && gistStore.files['guanka-sync.json'].content.length > 100, 'Gist 中存入加密备份 blob');
-  ok(!gistStore.files['guanka-sync.json'].content.includes('招商银行'), 'Gist 内容不含明文');
+  ok(gistStore.files['cc-manager-sync.json'] && gistStore.files['cc-manager-sync.json'].content.length > 100, 'Gist 中存入加密备份 blob');
+  ok(!gistStore.files['cc-manager-sync.json'].content.includes('招商银行'), 'Gist 内容不含明文');
   ok(vm.runInContext('SYNC.gistId', ctx) === 'mock-gist-id-123', 'gistId 已写回 SYNC 状态');
   ok(storage.get('ghGistId') === 'mock-gist-id-123', 'gistId 已持久化到 localStorage');
-  ok(gistStore.description === '管卡 · 同步备份', 'Gist 描述正确');
+  ok(gistStore.description === 'CC-Manager · 同步备份', 'Gist 描述正确');
 
   console.log('\n== 4. push 第二次走 PATCH 更新 ==');
   ghCallLog = [];
@@ -155,7 +155,7 @@ async function main() {
   console.log('\n== 5. pull：拉取并解密还原 ==');
   vm.runInContext('SYNC._status = "off"', ctx);
   const pulled = await vm.runInContext('(async () => syncPull())()', ctx);
-  ok(pulled && pulled.schema === 'guanka-backup', 'syncPull 返回解密后的备份对象');
+  ok(pulled && pulled.schema === 'cc-manager-backup', 'syncPull 返回解密后的备份对象');
   ok(pulled.cardTypes[0].bank === '招商银行', '拉取数据与推送数据一致');
 
   console.log('\n== 6. 防抖安全阀：未校验前禁止自动上传（防覆盖云端备份）==');

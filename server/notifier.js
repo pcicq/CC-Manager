@@ -18,8 +18,7 @@ const dns = require('dns');
  *   ::1 的完整写法 0:0:0:0:0:0:0:1、IPv4-mapped 的十六进制写法 ::ffff:7f00:1 /
  *   ::FFFF:7F00:0001（大写+补零）、AWS 元数据 ::ffff:a9fe:a9fe —— 全部放行（实测确认）。
  * 现改为：解析成 8 组 16bit 整数后按段判定，与写法无关。
- * 不用 net.BlockList：本实现需与 cloudflare/src/notifier.js **逐字节一致**
- * （vendor 垫片直接引用），而 Workers 环境没有 net 模块；也不用 BigInt 中转，
+ * 不用 net.BlockList：它对 IPv6 的等价写法覆盖不全；也不用 BigInt 中转，
  * 8 组 16bit 乘法合成 32bit 数全程在 Number 安全整数范围内，无精度陷阱。
  */
 
@@ -222,7 +221,7 @@ async function sendWxpusher(cfg, title, content) {
   const r = await postJson(url, {
     appToken: cfg.appToken,
     content: content,
-    summary: String(cfg.summaryPrefix || '管卡提醒') + '｜' + title,
+    summary: String(cfg.summaryPrefix || 'CC-Manager 提醒') + '｜' + title,
     contentType: 3, // markdown
     uids,
     topicIds,
@@ -260,7 +259,7 @@ async function sendBark(cfg, title, content) {
     title: title.slice(0, 100),
     body: content,
     level: cfg.level || 'active',
-    group: cfg.group || '管卡',
+    group: cfg.group || 'CC-Manager',
     isArchive: 1,
   });
   if (!r.ok) return r;
@@ -313,7 +312,7 @@ async function sendWecom(cfg, title, content) {
   if (!cfg.webhookKey) return { ok: false, error: '缺少 webhook Key' };
   const base = endpoint('NOTIFY_WECOM_URL', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send');
   const url = base + (base.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(String(cfg.webhookKey).trim());
-  const text = String(cfg.summaryPrefix || '管卡提醒') + '｜' + title + '\n' + content;
+  const text = String(cfg.summaryPrefix || 'CC-Manager 提醒') + '｜' + title + '\n' + content;
   // 微信兼容模式（wechatCompat）：发 text 纯文本，微信插件端可正常显示（markdown 会被微信端拒显）
   if (cfg.wechatCompat) {
     const r = await postJson(url, {

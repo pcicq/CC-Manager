@@ -1,13 +1,13 @@
 {
-  "name": "credit-card-manager-docker",
+  "name": "cc-manager",
   "version": "1.2.4",
-  "description": "管卡 — 信用卡管理工具（Docker 版）：卡种数据库 + 我的持卡 + 消费/权益记录 + 年费到期提醒",
+  "description": "CC-Manager — 信用卡管理工具（Docker 版）：卡种数据库 + 我的持卡 + 消费/权益记录 + 年费到期提醒",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=24"
   },
   "license": "MIT",
   "private": true

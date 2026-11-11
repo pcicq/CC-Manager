@@ -1,6 +1,6 @@
 'use strict';
 
-/* ICS 日历订阅：把管卡的各类时间提醒生成为标准 iCalendar 流（RFC 5545）
+/* ICS 日历订阅：把 CC-Manager 的各类时间提醒生成为标准 iCalendar 流（RFC 5545）
  *
  * 事件类型（全部全天事件 DTSTART;VALUE=DATE）：
  *   - 还款日：payment.lastPayDate（最后可还款日 = 银行到期日 + 宽限期）
@@ -11,7 +11,7 @@
  *   - 资产到期：会员卡/储值卡、卡/票、知识库订阅（非终身）的 expiry，
  *     日历视角展示窗口内全部到期日——不受推送提醒「提前 N 天」窗口限制
  *     （推送口径由 reminder/collectAssetExpiry 负责，两者职责不同）
- * UID 规则 guanka-<type>[-group]-<id>-<date>：跨刷新稳定，客户端据此做增量同步/去重。
+ * UID 规则 cc-manager-<type>[-group]-<id>-<date>：跨刷新稳定，客户端据此做增量同步/去重。
  *
  * 时区策略：全天事件（VALUE=DATE）不带时区，日历客户端按本地时区解释，
  * 与原系统「本地时区 YYYY-MM-DD 字符串」的语义一致，无需 VTIMEZONE。
@@ -24,7 +24,7 @@
 const D = require('./dates');
 const U = require('./util');
 
-const CALNAME = '管卡提醒';
+const CALNAME = 'CC-Manager 提醒';
 const HORIZON_DAYS = 183; // 滚动窗口约 6 个月
 
 /* ---------- RFC 5545 文本转义 + 折行 ---------- */
@@ -117,7 +117,7 @@ function collectEvents(computed, bills, now, assetData) {
           const g = groups.get(m.billGroupId) || [];
           const members = g.map((x) => x.alias || x.name || '未命名卡片');
           push({
-            uid: 'guanka-repay-group-' + m.billGroupId + '-' + p.lastPayDate,
+            uid: 'cc-manager-repay-group-' + m.billGroupId + '-' + p.lastPayDate,
             date: p.lastPayDate,
             title: '还款日：' + (m.billGroupName || '合并账单组') + '（' + g.length + ' 张卡）',
             desc: [
@@ -129,7 +129,7 @@ function collectEvents(computed, bills, now, assetData) {
         }
       } else {
         push({
-          uid: 'guanka-repay-' + m.id + '-' + p.lastPayDate,
+          uid: 'cc-manager-repay-' + m.id + '-' + p.lastPayDate,
           date: p.lastPayDate,
           title: '还款日：' + name,
           desc: [
@@ -147,7 +147,7 @@ function collectEvents(computed, bills, now, assetData) {
     // ② 年费日（每卡独立，已豁免也有收取日概念——下一年是否收取决于届时刷免进度）
     if (m.nextFeeDate) {
       push({
-        uid: 'guanka-fee-' + m.id + '-' + m.nextFeeDate,
+        uid: 'cc-manager-fee-' + m.id + '-' + m.nextFeeDate,
         date: m.nextFeeDate,
         title: '年费日：' + name,
         desc: [
@@ -165,7 +165,7 @@ function collectEvents(computed, bills, now, assetData) {
       const t = new Date(now.getFullYear(), now.getMonth() + 1, 0); // 当月月末
       const end = dstr(t);
       push({
-        uid: 'guanka-task-' + m.id + '-' + end,
+        uid: 'cc-manager-task-' + m.id + '-' + end,
         date: end,
         title: '刷卡任务截止：' + name,
         desc: [
@@ -185,7 +185,7 @@ function collectEvents(computed, bills, now, assetData) {
     const m = (computed || []).find((x) => x.id === b.myCardId) || {};
     const name = m.alias || m.name || '未命名卡片';
     push({
-      uid: 'guanka-bill-' + b.myCardId + '-' + (b.month || '') + '-' + b.dueDate,
+      uid: 'cc-manager-bill-' + b.myCardId + '-' + (b.month || '') + '-' + b.dueDate,
       date: b.dueDate,
       title: '账单到期：' + name + '（' + (b.month || '') + '）',
       desc: [
@@ -221,7 +221,7 @@ function collectEvents(computed, bills, now, assetData) {
           remain,
         ].filter(Boolean).join('\n');
         push({
-          uid: 'guanka-asset-' + kind + '-' + it.id + '-' + it.expiry,
+          uid: 'cc-manager-asset-' + kind + '-' + it.id + '-' + it.expiry,
           date: it.expiry,
           title: label + '到期：' + nm,
           desc,
@@ -245,7 +245,7 @@ function buildICS(events, now) {
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//guanka//credit-card-manager//CN',
+    'PRODID:-//cc-manager//cc-manager//CN',
     'CALSCALE:GREGORIAN',
     'METHOD:PUBLISH',
     'X-WR-CALNAME:' + esc(CALNAME),

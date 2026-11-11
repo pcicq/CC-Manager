@@ -1290,26 +1290,78 @@ async function openNotifyModal() {
 
 // ---------- 弹窗：账单邮件同步 ----------
 // 从 QQ 邮箱拉取未读账单邮件，解析后写入账单与消费明细。
-// 提供「预演」模式：只报告解析结果与匹配到的持卡，不写库，用于首次配置时确认。
+// 邮箱配置在前端填写（授权码存 data/imapConfig.json）；也可用环境变量预置（此时前端只读）。
 async function openMailSyncModal() {
   let st = { configured: false, enabled: false, user: '', processedCount: 0, recent: [] };
-  try { st = await api('/api/mails/status'); } catch (e) { /* 状态查询失败不阻断弹窗 */ }
+  let cfg = { user: '', pass: '', host: 'imap.qq.com', port: 993, enabled: false, envLocked: false };
+  try {
+    st = await api('/api/mails/status');
+    cfg = await api('/api/mails/config');
+  } catch (e) { /* 查询失败不阻断弹窗 */ }
+
+  const locked = !!cfg.envLocked;
+  const cfgHtml = locked
+    ? '<div style="font-size:12px;color:var(--text-2);padding:10px;background:var(--bg-2);border-radius:6px;margin-bottom:12px">' +
+      '邮箱由<b>部署环境变量</b>预置（IMAP_USER / IMAP_PASS），前端不可修改。' +
+      '如需改用页面配置，请清空环境变量后重建容器。</div>'
+    : '<div style="font-size:12px;color:var(--text-2);margin-bottom:6px">' +
+      '<b>邮箱配置</b>（保存后立即生效，无需重启容器）</div>' +
+      '<div class="field" style="margin-bottom:8px"><label>QQ 邮箱地址</label>' +
+      '<input id="mail-user-input" type="text" placeholder="你的QQ号@qq.com" value="' + esc(cfg.user || '') + '" style="width:100%"></div>' +
+      '<div class="field" style="margin-bottom:8px"><label>授权码（16 位，非 QQ 密码）</label>' +
+      '<input id="mail-pass-input" type="password" placeholder="留空表示不修改" value="' + esc(cfg.pass || '') + '" style="width:100%"></div>' +
+      '<div style="display:flex;gap:8px;margin-bottom:8px">' +
+      '<div class="field" style="flex:1;margin-bottom:0"><label>服务器</label>' +
+      '<input id="mail-host-input" type="text" value="' + esc(cfg.host || 'imap.qq.com') + '" style="width:100%"></div>' +
+      '<div class="field" style="width:90px;margin-bottom:0"><label>端口</label>' +
+      '<input id="mail-port-input" type="number" value="' + esc(cfg.port || 993) + '" style="width:100%"></div>' +
+      '</div>' +
+      '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:10px;cursor:pointer">' +
+      '<input id="mail-enabled-input" type="checkbox"' + (cfg.enabled ? ' checked' : '') + '>' +
+      '每 30 分钟自动拉取账单邮件</label>' +
+      '<div style="font-size:11px;color:var(--text-3);margin-bottom:10px;line-height:1.6">' +
+      '授权码获取：登录 mail.qq.com → 设置 → 账号与安全 → 开启 IMAP/SMTP 服务 → 生成 16 位授权码。' +
+      '授权码以明文存于 data/ 目录（与推送凭证一致），<b>备份 data/ 时会带上它</b>。</div>' +
+      '<button class="btn" id="btn-mail-save" style="margin-bottom:12px">保存配置</button>';
 
   const cfgHint = st.configured
     ? '邮箱已配置：<code>' + esc(st.user || '') + '</code>（' + (st.enabled ? '每 30 分钟自动同步' : '未开启自动同步') + '）'
-    : '<span style="color:#c0392b">未配置邮箱</span> —— 需在部署环境设置 <code>IMAP_USER</code> 与 <code>IMAP_PASS</code>（QQ 邮箱 16 位授权码），重启容器后生效。';
+    : '<span style="color:#c0392b">未配置邮箱</span> —— 请先填写下方配置并保存。';
 
   openModal('<div class="modal-title">账单邮件同步</div>',
     '<div style="font-size:12px;color:var(--text-2);margin-bottom:10px;line-height:1.7">' +
     '从 QQ 邮箱拉取未读的信用卡账单邮件，自动解析账单总额、到期还款日与逐笔消费。' +
     '<b>重复拉取不会重复导入</b>（已处理的邮件会记录在状态文件里）。</div>' +
     '<div style="font-size:12px;margin-bottom:12px">' + cfgHint + '</div>' +
+    cfgHtml +
     '<div style="font-size:12px;color:var(--text-2);margin-bottom:8px">已处理邮件：<b>' +
     fmtInt(st.processedCount || 0) + '</b> 封</div>' +
     '<div id="mail-sync-result" style="font-size:12px;color:var(--text-2);min-height:20px"></div>',
     '<button class="btn" data-close>关闭</button>' +
     '<button class="btn" id="btn-mail-dryrun">预演（不写库）</button>' +
     '<button class="btn primary" id="btn-mail-now">立即同步</button>');
+
+  // 保存配置
+  const saveBtn = $('#btn-mail-save');
+  if (saveBtn) saveBtn.addEventListener('click', async () => {
+    saveBtn.disabled = true;
+    try {
+      const body = {
+        user: $('#mail-user-input').value.trim(),
+        pass: $('#mail-pass-input').value,
+        host: $('#mail-host-input').value.trim(),
+        port: Number($('#mail-port-input').value),
+        enabled: $('#mail-enabled-input').checked,
+      };
+      await api('/api/mails/config', { method: 'PUT', body: body });
+      toast('邮箱配置已保存');
+      // 重新打开弹窗刷新状态（掩码串会被服务端转成「未修改」）
+      openMailSyncModal();
+    } catch (e) {
+      toast(e.message || '保存失败', 'error');
+      saveBtn.disabled = false;
+    }
+  });
 
   const run = async (dryRun) => {
     const box = $('#mail-sync-result');

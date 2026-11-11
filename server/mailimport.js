@@ -20,22 +20,67 @@ const U = require('./util');
 
 /* ---------- 配置 ---------- */
 
-/* 从环境变量读配置。授权码只走环境变量，绝不落盘到 data/ 或配置文件。
+/* 邮箱配置存在 data/imapConfig.json（前端可配置）。
+ *
+ * 优先级：前端保存的配置 > 环境变量。
+ * 环境变量仍保留作为「容器级预置」手段（例如 NAS 上用 .env 统一管理），
+ * 但前端配置更方便，改完立即生效、无需重建容器。
+ *
+ * 授权码落盘说明：与推送通道凭证（notify.json）一致 —— 都是明文存 data/ 卷。
+ * 该卷只在容器内可见；但也意味着**备份 data/ 时会带上授权码**，需自行留意。
+ * 想要「不落盘」的用户应改用环境变量注入（此时前端只读不可写）。
+ */
+function configPath(dataDir) {
+  return require('path').join(dataDir, 'imapConfig.json');
+}
+
+function loadSavedConfig(dataDir) {
+  const fs = require('fs');
+  try {
+    const raw = JSON.parse(fs.readFileSync(configPath(dataDir), 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveSavedConfig(dataDir, cfg) {
+  const fs = require('fs');
+  const path = require('path');
+  const p = configPath(dataDir);
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+    return true;
+  } catch (e) {
+    console.error('[CC-Manager] 邮箱配置保存失败:', e && e.message);
+    return false;
+  }
+}
+
+/* 从环境变量读配置。
  * IMAP_USER      QQ 邮箱完整地址（如 12345678@qq.com）
  * IMAP_PASS      16 位授权码（QQ 邮箱网页端「设置 → 账号与安全」生成）
  * IMAP_HOST      默认 imap.qq.com
  * IMAP_PORT      默认 993
  * IMAP_ENABLED   设 '1' 开启定时拉取（默认关，避免未配置时反复报错）
  */
-function loadConfig() {
-  const user = String(process.env.IMAP_USER || '').trim();
-  const pass = String(process.env.IMAP_PASS || '').trim();
+function loadConfig(dataDir) {
+  const saved = dataDir ? loadSavedConfig(dataDir) : {};
+  const envUser = String(process.env.IMAP_USER || '').trim();
+  const envPass = String(process.env.IMAP_PASS || '').trim();
+  // 前端配置优先；前端为空时回退环境变量
+  const user = String(saved.user || envUser).trim();
+  const pass = String(saved.pass || envPass).trim();
+  const host = String(saved.host || process.env.IMAP_HOST || 'imap.qq.com').trim();
+  const port = parseInt(saved.port || process.env.IMAP_PORT || '993', 10) || 993;
+  // enabled：前端明确设置时以其为准，否则看环境变量
+  const enabledRaw = saved.enabled !== undefined ? saved.enabled : process.env.IMAP_ENABLED;
   return {
-    user, pass,
-    host: String(process.env.IMAP_HOST || 'imap.qq.com').trim(),
-    port: parseInt(process.env.IMAP_PORT || '993', 10) || 993,
-    enabled: process.env.IMAP_ENABLED === '1' && !!user && !!pass,
+    user, pass, host, port,
+    enabled: enabledRaw === true || enabledRaw === '1' || enabledRaw === 1,
     configured: !!user && !!pass,
+    source: saved.user || saved.pass ? 'saved' : (envUser || envPass ? 'env' : 'none'),
   };
 }
 
@@ -206,7 +251,7 @@ function applyParsed(store, parsed, matched, opts) {
  */
 async function syncBills(store, opts) {
   const o = opts || {};
-  const cfg = loadConfig();
+  const cfg = loadConfig(store.dir);
   const out = { ok: false, scanned: 0, imported: 0, skipped: 0, failed: 0, results: [], error: '' };
 
   if (!cfg.configured) {
@@ -291,7 +336,7 @@ async function syncBills(store, opts) {
 
 /* 定时任务入口：静默失败（每 15 分钟一次，不该刷屏）。 */
 async function runScheduledSync(store) {
-  const cfg = loadConfig();
+  const cfg = loadConfig(store.dir);
   if (!cfg.enabled) return;
   try {
     const out = await syncBills(store, {});
@@ -307,4 +352,5 @@ async function runScheduledSync(store) {
 module.exports = {
   loadConfig, syncBills, runScheduledSync, matchMyCard, applyParsed,
   loadState, saveState, statePath, BILL_SUBJECT_HINT,
+  loadSavedConfig, saveSavedConfig, configPath,
 };

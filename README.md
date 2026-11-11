@@ -264,22 +264,39 @@ TRUST_PROXY=1
 从 QQ 邮箱自动抓取信用卡账单邮件，解析出**账单总额、到期还款日**与**逐笔消费明细**，
 直接写入账单流水与消费记录 —— 不用手抄账单。
 
-### 配置（一次性）
+### 配置（在前端页面填，不用改容器）
+
+首页工具栏 → **「账单同步」** → 填 QQ 邮箱与授权码 → **保存配置**（立即生效，无需重启容器）。
 
 1. 登录 [mail.qq.com](https://mail.qq.com) → **设置 → 账号与安全** → 开启 **IMAP/SMTP 服务**
    （需短信验证）→ 生成 **16 位授权码**
-2. 在部署目录建 `.env`（参考 `.env.example`）：
+2. 在「账单同步」弹窗里填：
+   - **QQ 邮箱地址**：如 `12345678@qq.com`
+   - **授权码**：上一步的 16 位码（**不是 QQ 密码**）
+   - 勾选「每 30 分钟自动拉取账单邮件」（不勾选则只能手动触发）
+3. 点「保存配置」，然后先点「**预演（不写库）**」验证解析结果，确认无误再「立即同步」
+
+> **安全说明**：授权码存于 `data/imapConfig.json`（与推送凭证 `notify.json` 同一套明文机制），
+> GET 接口只返回掩码（`••••` + 末 4 位）、不回传真值。
+> ⚠️ **备份 `data/` 目录时会带上授权码**，请自行留意。
+> 不想让它落盘的用户可用环境变量注入（见下方「环境变量方式」）。
+
+<details>
+<summary>环境变量方式（不想让授权码落盘时用）</summary>
+
+在部署目录建 `.env`（参考 `.env.example`）：
 
 ```bash
 IMAP_USER=你的QQ号@qq.com
 IMAP_PASS=上一步的16位授权码
-IMAP_ENABLED=1          # 1=每30分钟自动同步；0=只在页面手动触发
+IMAP_ENABLED=1
 ```
 
-3. `docker compose up -d --build` 重建容器
+`docker compose up -d --build` 重建容器生效。
+**环境变量优先于页面配置**：一旦检测到环境变量已配置，页面上的配置区会变为只读
+（防止用户改坏部署级预置配置），此时页面保存接口返回 409。
 
-> **安全**：授权码只走环境变量，不写入 `data/` 或任何配置文件；IMAP 连接默认校验 TLS 证书
-> （防中间人窃取授权码）。QQ 邮箱默认关闭 IMAP 服务，需手动开启。
+</details>
 
 ### 使用
 
@@ -355,7 +372,7 @@ DATA_DIR=./data node server/index.js
 
 ## 开发自检（可选）
 
-八套自动化验证脚本，均无需额外依赖（`ui-test` 需 jsdom）：
+九套自动化验证脚本，均无需额外依赖（`ui-test` 需 jsdom）：
 
 | 脚本 | 覆盖范围 | 断言数 |
 |------|---------|--------|
@@ -366,6 +383,7 @@ DATA_DIR=./data node server/index.js
 | `tools/imap-test.js` | IMAP 客户端：TLS 连接、登录、选箱、UID 搜索/拉取、**literal 字节精确性（中文正文不截断）**、MIME 解码（QP/base64/GBK/multipart） | 22 |
 | `tools/mailbill-test.js` | 账单邮件解析：金额/日期归一、HTML 表格与纯文本、**汇总行不误判为明细**、负数转正与退款标记 | 53 |
 | `tools/mailimport-test.js` | 账单同步链路：解析→匹配持卡→写库、**幂等（重复拉取不重复写）**、账单同月唯一、dryRun 预演不落盘 | 39 |
+| `tools/mailconfig-test.js` | 前端邮箱配置：保存生效、**授权码只回掩码**、掩码串视为不修改、环境变量预置时锁定 | 32 |
 | `tools/ui-test.js` | 前端逻辑：页面渲染、抽屉、记一笔、补录、权益超限拦截、编辑持卡、卡种库、主题切换、**合并账单组交互（含成员移出）** | 75 |
 
 ```bash
@@ -376,6 +394,7 @@ node tools/qa-wecom-e2e.js           # 内置 mock 服务，直接跑
 node tools/imap-test.js              # 本地模拟 IMAP 服务器（自签证书），直接跑
 node tools/mailbill-test.js          # 纯逻辑，直接跑
 node tools/mailimport-test.js        # 本地模拟 IMAP + 临时数据目录，直接跑
+node tools/mailconfig-test.js        # 纯逻辑，直接跑
 
 npm i -g jsdom                       # ui-test 需要 jsdom
 node server/index.js &               # 先起服务
@@ -412,6 +431,7 @@ NODE_PATH=<jsdom所在node_modules> node tools/ui-test.js
 | POST | /api/mycards/:id/bills/generate | 生成本期账单 |
 | POST | /api/mails/sync | 账单邮件同步（body: `{dryRun}` 预演不写库） |
 | GET | /api/mails/status | 邮箱配置状态与已处理邮件数 |
+| GET/PUT | /api/mails/config | 邮箱配置读写（授权码只回掩码，环境变量预置时只读） |
 | GET/POST | /api/billgroups | 合并账单组查询/新建（校验组内同还款日） |
 | PUT/DELETE | /api/billgroups/:id | 改组名与成员/解散组 |
 | POST | /api/mycards/:id/points | 积分抵扣开关 |

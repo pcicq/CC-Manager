@@ -84,6 +84,25 @@ function maskNotifySecrets(cfg) {
   return clone;
 }
 
+/* 邮箱地址不是凭证，做局部遮蔽即可（用户要能确认填对了没）：
+ * 12345678@qq.com → 12***@qq.com */
+function maskEmail(v) {
+  const s = String(v || '').trim();
+  if (!s) return '';
+  const at = s.indexOf('@');
+  if (at <= 0) return maskSecret(s);
+  const name = s.slice(0, at);
+  const domain = s.slice(at);
+  return (name.length <= 2 ? name : name.slice(0, 2) + '***') + domain;
+}
+
+/* 判断是否是邮箱遮蔽串（含 '***' 标记）。
+ * 必须能识别：前端原样回传遮蔽串时，若当成新地址存进去，
+ * 邮箱地址会被永久损坏（与凭证掩码同源问题，见 isMaskedSecret）。 */
+function isMaskedEmail(v) {
+  return typeof v === 'string' && v.indexOf('***') >= 0;
+}
+
 function groupNameOf(groupId) {
   if (!groupId) return '';
   const g = getBillGroups().find((x) => x.id === groupId);
@@ -556,6 +575,8 @@ function matchRoute(method, pathname) {
     ['GET', /^\/api\/notify\/history$/],
     ['POST', /^\/api\/mails\/sync$/],
     ['GET', /^\/api\/mails\/status$/],
+    ['GET', /^\/api\/mails\/config$/],
+    ['PUT', /^\/api\/mails\/config$/],
     ['GET', /^\/api\/calendar\.ics$/],
     ['GET', /^\/api\/bills$/],
     ['POST', /^\/api\/bills$/],
@@ -2157,6 +2178,50 @@ async function handle(method, pathname, url, body, req) {
   }
 
   // ---- 账单邮件同步（QQ 邮箱 IMAP）----
+  // 邮箱配置（前端可改）：授权码与推送凭证同一套掩码语义 ——
+  // GET 不回传真值，PUT 时「掩码串视为未修改」沿用磁盘原值。
+  if (pathname === '/api/mails/config' && method === 'GET') {
+    const cfg = mailimport.loadConfig(store.dir);
+    return json({
+      user: maskEmail(cfg.user),
+      pass: cfg.pass ? maskSecret(cfg.pass) : '',
+      host: cfg.host,
+      port: cfg.port,
+      enabled: cfg.enabled,
+      configured: cfg.configured,
+      source: cfg.source,
+      // 环境变量里已配好时，前端不允许覆盖（避免用户改坏部署级预置配置）
+      envLocked: cfg.source === 'env',
+    });
+  }
+  if (pathname === '/api/mails/config' && method === 'PUT') {
+    const cfg = mailimport.loadConfig(store.dir);
+    if (cfg.source === 'env') {
+      return err('邮箱由环境变量预置（IMAP_USER / IMAP_PASS），请修改部署环境变量后重建容器', 409);
+    }
+    const incoming = body || {};
+    const saved = mailimport.loadSavedConfig(store.dir);
+    const next = Object.assign({}, saved);
+    // 遮蔽串 → 视为未修改，沿用原值（邮箱用局部遮蔽串，授权码用凭证掩码串）
+    if ('user' in incoming) {
+      next.user = (isMaskedSecret(incoming.user) || isMaskedEmail(incoming.user))
+        ? (saved.user || '') : String(incoming.user || '').trim();
+    }
+    if ('pass' in incoming) {
+      next.pass = isMaskedSecret(incoming.pass) ? (saved.pass || '') : String(incoming.pass || '').trim();
+    }
+    if ('host' in incoming) next.host = String(incoming.host || '').trim() || 'imap.qq.com';
+    if ('port' in incoming) {
+      const p = parseInt(incoming.port, 10);
+      next.port = (p > 0 && p < 65536) ? p : 993;
+    }
+    if ('enabled' in incoming) next.enabled = incoming.enabled === true || incoming.enabled === '1';
+    // 两者其一为空则视为未配置完整
+    if (!next.user || !next.pass) next.enabled = false;
+    mailimport.saveSavedConfig(store.dir, next);
+    const after = mailimport.loadConfig(store.dir);
+    return json({ ok: true, configured: after.configured, enabled: after.enabled, user: maskEmail(after.user) });
+  }
   // 手动触发：拉取未读账单邮件并导入。dryRun=true 时只预演不写库，
   // 用于首次配置时确认「解析结果与匹配到的持卡」是否正确。
   if (pathname === '/api/mails/sync' && method === 'POST') {
@@ -2167,7 +2232,7 @@ async function handle(method, pathname, url, body, req) {
   }
   // 同步状态查询：配置是否就绪、已处理邮件数、最近处理结果
   if (pathname === '/api/mails/status' && method === 'GET') {
-    const cfg = mailimport.loadConfig();
+    const cfg = mailimport.loadConfig(store.dir);
     const state = mailimport.loadState(store.dir);
     const processed = state.processed || {};
     const uids = Object.keys(processed);
@@ -2176,7 +2241,7 @@ async function handle(method, pathname, url, body, req) {
       configured: cfg.configured,
       enabled: cfg.enabled,
       host: cfg.host,
-      user: cfg.user ? cfg.user.replace(/^(.{2}).*(@.*)$/, '$1***$2') : '',
+      user: maskEmail(cfg.user),
       processedCount: uids.length,
       recent: recent,
     });

@@ -350,18 +350,17 @@ function startNotifyScheduler() {
 }
 
 // 账单邮件同步调度：每 30 分钟拉一次邮箱。
-// 未配置邮箱（IMAP_USER/IMAP_PASS 缺失）时直接不启动 —— 避免每半小时刷一条错误日志。
+//
+// 调度器**常驻启动**，每次 tick 才读配置 —— 这样前端保存邮箱配置后无需重启容器，
+// 最迟一个 tick（30 分钟）即生效；未配置/未开启时 tick 直接跳过，不产生错误日志。
 function startMailScheduler() {
-  const cfg = mailimport.loadConfig();
-  if (!cfg.enabled) {
-    if (cfg.configured) {
-      console.log('  账单邮件同步: 已配置邮箱但未开启（设 IMAP_ENABLED=1 启用）');
-    } else {
-      console.log('  账单邮件同步: 未配置（需设置 IMAP_USER / IMAP_PASS 环境变量）');
-    }
-    return;
+  const cfg = mailimport.loadConfig(store.dir);
+  if (cfg.configured) {
+    console.log('  账单邮件同步: 已配置 ' + cfg.user.replace(/^(.{2}).*(@.*)$/, '$1***$2') +
+      '（' + (cfg.enabled ? '每 30 分钟自动同步' : '未开启自动同步，可在页面「账单同步」里开启') + '）');
+  } else {
+    console.log('  账单邮件同步: 未配置（可在页面「账单同步」里填写 QQ 邮箱与授权码）');
   }
-  console.log('  账单邮件同步: 已启用（每 30 分钟拉取 ' + cfg.user.replace(/^(.{2}).*(@.*)$/, '$1***$2') + '）');
   const tick = () => { mailimport.runScheduledSync(store); };
   setTimeout(tick, 60000); // 启动 1 分钟后首次拉取（避开启动高峰）
   setInterval(tick, 30 * 60 * 1000).unref();

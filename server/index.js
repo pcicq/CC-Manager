@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const { Store } = require('./db');
 const routes = require('./routes');
 const auth = require('./auth');
+const mailimport = require('./mailimport');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 // 默认仍监听所有网卡（容器内必须如此，否则端口映射收不到请求），
@@ -329,6 +330,7 @@ server.listen(PORT, HOST, () => {
   }
   console.log('============================================');
   startNotifyScheduler();
+  startMailScheduler();
 });
 
 // 提醒调度：容器常驻进程每 10 分钟探测一次，实际检查间隔由 notify 配置决定
@@ -345,6 +347,24 @@ function startNotifyScheduler() {
   };
   setTimeout(tick, 15000); // 启动后先跑一次（首次 lastCheckAt 为空，会立即检查）
   setInterval(tick, 10 * 60 * 1000).unref();
+}
+
+// 账单邮件同步调度：每 30 分钟拉一次邮箱。
+// 未配置邮箱（IMAP_USER/IMAP_PASS 缺失）时直接不启动 —— 避免每半小时刷一条错误日志。
+function startMailScheduler() {
+  const cfg = mailimport.loadConfig();
+  if (!cfg.enabled) {
+    if (cfg.configured) {
+      console.log('  账单邮件同步: 已配置邮箱但未开启（设 IMAP_ENABLED=1 启用）');
+    } else {
+      console.log('  账单邮件同步: 未配置（需设置 IMAP_USER / IMAP_PASS 环境变量）');
+    }
+    return;
+  }
+  console.log('  账单邮件同步: 已启用（每 30 分钟拉取 ' + cfg.user.replace(/^(.{2}).*(@.*)$/, '$1***$2') + '）');
+  const tick = () => { mailimport.runScheduledSync(store); };
+  setTimeout(tick, 60000); // 启动 1 分钟后首次拉取（避开启动高峰）
+  setInterval(tick, 30 * 60 * 1000).unref();
 }
 
 process.on('SIGTERM', () => { console.log('[CC-Manager] 收到 SIGTERM，退出'); process.exit(0); });

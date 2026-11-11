@@ -1,0 +1,173 @@
+'use strict';
+
+/* IMAP 协议模拟服务器（仅测试用）：在本地起一个 TLS 服务，跑通真实 IMAP 交互。
+ *
+ * 存在的意义：IMAP 客户端是手写协议实现，用真实 socket 往返才能暴露
+ * 命令/响应串线、literal 字节截断、编码解码等只在真机上出现的问题。
+ *
+ * 依赖 openssl 生成自签证书（测试专用，不用于生产）。
+ */
+
+const tls = require('tls');
+const net = require('net');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+function ensureCert(dir) {
+  const key = path.join(dir, 'test-key.pem');
+  const cert = path.join(dir, 'test-cert.pem');
+  if (!fs.existsSync(key) || !fs.existsSync(cert)) {
+    // 必须带 SAN：Node 17+ 已不再接受「仅 CN、无 subjectAltName」的证书
+    try {
+      execFileSync('openssl', [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=localhost',
+        '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
+      ], { stdio: 'ignore' });
+    } catch (e) {
+      // 无 openssl（如 alpine 基础镜像）：回退明文模式，测试仍可跑
+      return { key: '', cert: '' };
+    }
+  }
+  return { key, cert };
+}
+
+/* 启动模拟 IMAP 服务器。
+ * inbox: [{uid, raw}] —— 预置邮件（raw 为完整 MIME 原文）
+ *
+ * 传输方式：优先 TLS（需 openssl 生成自签证书）；**无 openssl 时自动回退明文** ——
+ * alpine 基础镜像不带 openssl，测试不该因此跑不起来。明文模式下客户端需传 secure:false。
+ * 返回 {port, ca, secure, close()}
+ */
+function startServer(opts) {
+  const o = opts || {};
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'imap-test-'));
+  const { key, cert } = ensureCert(dir);
+  const secure = fs.existsSync(key) && fs.existsSync(cert);
+
+  const state = {
+    inbox: o.inbox || [],
+    // 记录收到的命令序列，测试里用于断言调用顺序
+    commands: [],
+    loginShouldFail: !!o.loginShouldFail,
+  };
+
+  const onConn = (sock) => {
+    let buf = Buffer.alloc(0);
+    let authed = false;
+    let selected = false;
+
+    const write = (s) => sock.write(s);
+
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      for (;;) {
+        const i = buf.indexOf('\r\n');
+        if (i < 0) return;
+        const line = buf.slice(0, i).toString('latin1');
+        buf = buf.slice(i + 2);
+        handle(line);
+      }
+    });
+
+    function handle(line) {
+      state.commands.push(line);
+      const m = /^(\S+)\s+(\S+)(?:\s+([\s\S]*))?$/.exec(line);
+      if (!m) return;
+      const tag = m[1], verb = (m[2] || '').toUpperCase(), rest = m[3] || '';
+      // UID SEARCH / UID FETCH 的顶层动词是 UID，子命令在参数里
+      const parts = rest.split(/\s+/).filter(Boolean);
+      const cmd = verb === 'UID' ? (parts[0] || '').toUpperCase() : verb;
+      // UID 子命令的其余参数（去掉子命令名本身）
+      const arg = verb === 'UID' ? parts.slice(1).join(' ') : rest;
+
+      if (cmd === 'LOGIN') {
+        if (state.loginShouldFail) {
+          write(tag + ' NO [AUTHENTICATIONFAILED] Invalid credentials\r\n');
+          return;
+        }
+        authed = true;
+        write(tag + ' OK LOGIN completed\r\n');
+        return;
+      }
+      if (!authed) {
+        write(tag + ' NO Not authenticated\r\n');
+        return;
+      }
+      if (cmd === 'SELECT') {
+        selected = true;
+        write('* ' + state.inbox.length + ' EXISTS\r\n');
+        write('* 0 RECENT\r\n');
+        write('* OK [UIDVALIDITY 1] UIDs valid\r\n');
+        write(tag + ' OK [READ-WRITE] SELECT completed\r\n');
+        return;
+      }
+      if (cmd === 'SEARCH') {
+        const uids = state.inbox.map((m2) => m2.uid);
+        write('* SEARCH ' + uids.join(' ') + '\r\n');
+        write(tag + ' OK SEARCH completed\r\n');
+        return;
+      }
+      if (cmd === 'FETCH') {
+        // FETCH 参数形如 "101 (BODY.PEEK[])" 或 "101 BODY.PEEK[]"
+        const um = /(?:^|\s)(\d+)(?:\s|$)/.exec(arg);
+        const uid = um ? Number(um[1]) : 0;
+        const mail = state.inbox.find((x) => x.uid === uid);
+        if (!mail) {
+          write(tag + ' NO No such message\r\n');
+          return;
+        }
+        const raw = Buffer.isBuffer(mail.raw) ? mail.raw : Buffer.from(String(mail.raw), 'latin1');
+        // 关键：literal 按字节长度给出，随后紧跟原始字节 —— 客户端必须按字节精确读取
+        write('* ' + uid + ' FETCH (BODY[] {' + raw.length + '}\r\n');
+        sock.write(raw);
+        write(')\r\n');
+        write(tag + ' OK FETCH completed\r\n');
+        return;
+      }
+      if (cmd === 'LOGOUT') {
+        write('* BYE Logging out\r\n');
+        write(tag + ' OK LOGOUT completed\r\n');
+        sock.end();
+        return;
+      }
+      if (cmd === 'NOOP') {
+        write(tag + ' OK NOOP completed\r\n');
+        return;
+      }
+      write(tag + ' BAD Unknown command\r\n');
+    }
+
+    sock.on('error', () => { /* 客户端断开，忽略 */ });
+    write('* OK [CAPABILITY IMAP4rev1] Test IMAP server ready\r\n');
+  };
+
+  const server = secure
+    ? tls.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, onConn)
+    : net.createServer(onConn);
+
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      resolve({
+        port,
+        state,
+        // 是否走 TLS；明文模式下客户端需传 secure:false
+        secure: secure,
+        // 供客户端指定信任的 CA，测试里走完整证书校验路径（不开全局不安全开关）
+        ca: secure ? fs.readFileSync(cert) : null,
+        close: () => new Promise((r) => {
+          server.close(() => {
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* ignore */ }
+            r();
+          });
+        }),
+      });
+    });
+  });
+}
+
+module.exports = { startServer, ensureCert };

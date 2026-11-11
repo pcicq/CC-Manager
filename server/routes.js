@@ -8,6 +8,7 @@ const reminder = require('./reminder');
 const ics = require('./ics');
 const D = require('./dates');
 const A = require('./assets');
+const mailimport = require('./mailimport');
 
 // 版本号单一事实来源：根 package.json（启动加载一次）。
 // 页脚「CC-Manager vX.Y.Z」来自 /api/health，此前版本号在 health 与 package.json
@@ -553,6 +554,8 @@ function matchRoute(method, pathname) {
     ['POST', /^\/api\/notify\/test$/],
     ['POST', /^\/api\/notify\/check$/],
     ['GET', /^\/api\/notify\/history$/],
+    ['POST', /^\/api\/mails\/sync$/],
+    ['GET', /^\/api\/mails\/status$/],
     ['GET', /^\/api\/calendar\.ics$/],
     ['GET', /^\/api\/bills$/],
     ['POST', /^\/api\/bills$/],
@@ -2151,6 +2154,32 @@ async function handle(method, pathname, url, body, req) {
   if (pathname === '/api/notify/history' && method === 'GET') {
     const cfg = reminder.normalizeConfig(getNotifyRaw());
     return json({ history: cfg.history || [], enabled: cfg.enabled, intervalMinutes: cfg.intervalMinutes });
+  }
+
+  // ---- 账单邮件同步（QQ 邮箱 IMAP）----
+  // 手动触发：拉取未读账单邮件并导入。dryRun=true 时只预演不写库，
+  // 用于首次配置时确认「解析结果与匹配到的持卡」是否正确。
+  if (pathname === '/api/mails/sync' && method === 'POST') {
+    const b = body || {};
+    const out = await mailimport.syncBills(store, { dryRun: b.dryRun === true, limit: Number(b.limit) || undefined });
+    if (!out.ok) return err(out.error || '账单同步失败');
+    return json(out);
+  }
+  // 同步状态查询：配置是否就绪、已处理邮件数、最近处理结果
+  if (pathname === '/api/mails/status' && method === 'GET') {
+    const cfg = mailimport.loadConfig();
+    const state = mailimport.loadState(store.dir);
+    const processed = state.processed || {};
+    const uids = Object.keys(processed);
+    const recent = uids.slice(-10).map((uid) => Object.assign({ uid: Number(uid) }, processed[uid]));
+    return json({
+      configured: cfg.configured,
+      enabled: cfg.enabled,
+      host: cfg.host,
+      user: cfg.user ? cfg.user.replace(/^(.{2}).*(@.*)$/, '$1***$2') : '',
+      processedCount: uids.length,
+      recent: recent,
+    });
   }
 
   // ---- ICS 日历订阅 ----

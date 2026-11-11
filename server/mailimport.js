@@ -1,0 +1,310 @@
+'use strict';
+
+/* 账单邮件同步：QQ 邮箱 → 账单数据（bills）+ 消费明细（consumptions）
+ *
+ * 链路：IMAP 拉未读邮件 → 识别账单邮件 → 解析 → 匹配持卡 → 写库
+ *
+ * 幂等是本模块的核心约束：
+ *   邮件用 UID 标识，UID 在同一邮箱内稳定不变（序号会漂移，UID 不会）。
+ *   已处理的 UID 记在 mailState.processed（持久化到 data/mailState.json），
+ *   同一封邮件重复拉取不会重复写库。
+ *   另有一层「账单唯一性」兜底：同一持卡 + 同一出账月份只允许一条账单
+ *   （与 POST /api/bills 的校验口径一致），避免解析差异导致重复账单。
+ *
+ * 持卡匹配：优先用邮件里的卡号尾号；无尾号时退回「银行 + 卡种名关键词」。
+ */
+
+const imap = require('./imap');
+const mb = require('./mailbill');
+const U = require('./util');
+
+/* ---------- 配置 ---------- */
+
+/* 从环境变量读配置。授权码只走环境变量，绝不落盘到 data/ 或配置文件。
+ * IMAP_USER      QQ 邮箱完整地址（如 12345678@qq.com）
+ * IMAP_PASS      16 位授权码（QQ 邮箱网页端「设置 → 账号与安全」生成）
+ * IMAP_HOST      默认 imap.qq.com
+ * IMAP_PORT      默认 993
+ * IMAP_ENABLED   设 '1' 开启定时拉取（默认关，避免未配置时反复报错）
+ */
+function loadConfig() {
+  const user = String(process.env.IMAP_USER || '').trim();
+  const pass = String(process.env.IMAP_PASS || '').trim();
+  return {
+    user, pass,
+    host: String(process.env.IMAP_HOST || 'imap.qq.com').trim(),
+    port: parseInt(process.env.IMAP_PORT || '993', 10) || 993,
+    enabled: process.env.IMAP_ENABLED === '1' && !!user && !!pass,
+    configured: !!user && !!pass,
+  };
+}
+
+/* 哪些主题/发件人算「账单邮件」—— 用来过滤掉银行的营销邮件、催收短信等。
+ * 判定宽松些：宁可多进来让解析器拒绝，也别漏掉账单（漏 = 用户数据缺失）。
+ */
+const BILL_SUBJECT_HINT = /账单|对账单|结单|月结|应还|还款|消费清单|交易明细|本期账/;
+
+/* ---------- 状态存储 ---------- */
+
+/* 已处理邮件的状态。放在 data/mailState.json。
+ * 结构：{ processed: { "<uid>": {at, month, amount, myCardId, subject} } }
+ */
+function statePath(dataDir) {
+  return require('path').join(dataDir, 'mailState.json');
+}
+
+function loadState(dataDir) {
+  const fs = require('fs');
+  const p = statePath(dataDir);
+  try {
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : { processed: {} };
+  } catch (e) {
+    return { processed: {} };
+  }
+}
+
+function saveState(dataDir, state) {
+  const fs = require('fs');
+  const path = require('path');
+  const p = statePath(dataDir);
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(state, null, 2));
+  } catch (e) {
+    // 状态写失败不阻断本次导入，但要记日志（否则下次会重复导入）
+    console.error('[CC-Manager] 邮件状态写入失败（下次可能重复导入）:', e && e.message);
+  }
+}
+
+/* ---------- 持卡匹配 ---------- */
+
+/* 从持卡列表里找出与邮件对应的卡。
+ * 优先级：尾号 + 银行双条件 → 银行唯一 → 仅一张持卡。
+ *
+ * 关键：尾号在不同银行间**可能重复**（两家银行都有尾号 1234 的卡很常见）。
+ * 因此尾号命中后必须校验银行 —— 银行已知且与持卡不符时，不算匹配。
+ * 否则会把招行账单挂到交行的卡上，账单数据直接错卡。
+ *
+ * 返回 {card, reason} 或 null。
+ */
+function matchMyCard(myCards, parsed) {
+  if (!myCards.length) return null;
+
+  const bank = String(parsed.bank || '').trim();
+  const tail = String(parsed.cardTail || '').trim();
+  const tailOf = (m) => String(m.cardTail || '').slice(-4) || String(m.cardNo || '').slice(-4);
+
+  // ① 尾号匹配（银行已知时要求银行也一致；银行未知则仅凭尾号）
+  if (tail) {
+    const tailHits = myCards.filter((m) => tailOf(m) === tail);
+    if (tailHits.length) {
+      if (!bank) {
+        return { card: tailHits[0], reason: '卡号尾号 ' + tail + '（邮件未识别银行）' };
+      }
+      // 银行一致的那张才算命中
+      const sameBank = tailHits.filter((m) => m.bank === bank);
+      if (sameBank.length === 1) return { card: sameBank[0], reason: '卡号尾号 + 银行匹配' };
+      if (sameBank.length > 1) {
+        // 同银行同尾号多张（罕见）→ 用主题里的卡名关键词缩小
+        const subject = String(parsed.subject || '');
+        const hit = sameBank.find((m) => m.name && subject.indexOf(String(m.name).slice(0, 4)) >= 0);
+        if (hit) return { card: hit, reason: '卡号尾号 + 银行 + 卡名匹配' };
+      }
+      // 尾号相同但银行不符 → 明确不匹配
+      return null;
+    }
+  }
+
+  // ② 银行匹配（银行名相同 → 若唯一则直接命中）
+  if (bank) {
+    const sameBank = myCards.filter((m) => m.bank === bank);
+    if (sameBank.length === 1) return { card: sameBank[0], reason: '银行唯一匹配（' + bank + '）' };
+    if (sameBank.length > 1) {
+      // 多张同银行卡：用邮件主题里的卡名关键词缩小范围
+      const subject = String(parsed.subject || '');
+      const hit = sameBank.find((m) => m.name && subject.indexOf(String(m.name).slice(0, 4)) >= 0);
+      if (hit) return { card: hit, reason: '银行+卡名关键词匹配' };
+    }
+  }
+
+  // ③ 全部持卡只有一张 → 直接用（个人自用场景常见）
+  if (myCards.length === 1) return { card: myCards[0], reason: '仅一张持卡' };
+
+  return null;
+}
+
+/* ---------- 入库 ---------- */
+
+/* 把解析结果写入 bills / consumptions。
+ * store：项目的 Store 实例（routes.init 时注入）
+ * opts：{ dryRun } dryRun=true 时只返回将要做的动作，不写库
+ */
+function applyParsed(store, parsed, matched, opts) {
+  const o = opts || {};
+  const actions = [];
+  const myCardId = matched.card.id;
+
+  // ① 账单
+  const bills = store.readArray('bills');
+  const existingBill = bills.find((b) => b.myCardId === myCardId && b.month === parsed.month);
+  if (existingBill) {
+    actions.push({ type: 'bill', status: 'skip', reason: '该卡 ' + parsed.month + ' 账单已存在（金额 ' + existingBill.amount + '）' });
+  } else {
+    const rec = {
+      id: U.uid(),
+      myCardId: myCardId,
+      month: parsed.month,
+      amount: Math.round(Number(parsed.amount) * 100) / 100,
+      dueDate: parsed.dueDate || '',
+      paid: '未还',
+      paidDate: '',
+      note: '邮件导入：' + (parsed.bank || '') + ' ' + (parsed.subject || '').slice(0, 40),
+      createdAt: new Date().toISOString(),
+    };
+    if (!o.dryRun) {
+      bills.push(rec);
+      store.write('bills', bills);
+    }
+    actions.push({ type: 'bill', status: 'created', month: rec.month, amount: rec.amount, dueDate: rec.dueDate });
+  }
+
+  // ② 消费明细（幂等：按 日期+金额+摘要 判重）
+  const txns = (parsed.txns || []).filter((t) => !t.refund);
+  if (txns.length) {
+    const cons = store.readArray('consumptions');
+    let added = 0, skipped = 0;
+    for (const t of txns) {
+      const dup = cons.some((c) => c.myCardId === myCardId && c.date === t.date
+        && Math.abs(Number(c.amount) - Number(t.amount)) < 0.005
+        && String(c.note || '').indexOf(t.desc.slice(0, 12)) >= 0);
+      if (dup) { skipped++; continue; }
+      if (!o.dryRun) {
+        cons.push({
+          id: U.uid(), myCardId: myCardId, date: t.date, type: 'amount',
+          amount: Math.round(Number(t.amount) * 100) / 100,
+          channel: '其他', category: '其他',
+          note: String(t.desc || '').slice(0, 60),
+          createdAt: new Date().toISOString(),
+        });
+      }
+      added++;
+    }
+    if (!o.dryRun && added) store.write('consumptions', cons);
+    actions.push({ type: 'consumptions', status: added ? 'created' : 'skipped', added, skipped, total: txns.length });
+  }
+
+  return actions;
+}
+
+/* ---------- 主流程 ---------- */
+
+/* 拉取并导入账单邮件。
+ * store：项目 Store 实例
+ * opts：{ dryRun, limit }
+ * 返回 {ok, scanned, imported, skipped, failed, results[], error}
+ */
+async function syncBills(store, opts) {
+  const o = opts || {};
+  const cfg = loadConfig();
+  const out = { ok: false, scanned: 0, imported: 0, skipped: 0, failed: 0, results: [], error: '' };
+
+  if (!cfg.configured) {
+    out.error = '未配置邮箱（需设置 IMAP_USER 与 IMAP_PASS 环境变量）';
+    return out;
+  }
+
+  let mails;
+  try {
+    mails = await imap.fetchUnseen({
+      host: cfg.host, port: cfg.port, user: cfg.user, pass: cfg.pass,
+    });
+  } catch (e) {
+    out.error = '邮箱连接失败：' + (e && e.message ? e.message : e);
+    return out;
+  }
+
+  out.scanned = mails.length;
+  const state = loadState(store.dir);
+  const myCards = store.readArray('mycards');
+  const limit = o.limit || 50;
+
+  for (const mail of mails.slice(0, limit)) {
+    const uidKey = String(mail.uid);
+
+    // 已处理过 → 跳过（幂等主防线）
+    if (state.processed && state.processed[uidKey]) {
+      out.skipped++;
+      continue;
+    }
+
+    // 不是账单邮件 → 标记已处理，避免每次都重复扫描
+    const subject = String(mail.subject || '');
+    const looksBill = BILL_SUBJECT_HINT.test(subject) || BILL_SUBJECT_HINT.test(String(mail.text || '').slice(0, 500));
+    if (!looksBill) {
+      state.processed[uidKey] = { at: new Date().toISOString(), result: 'not-bill' };
+      out.skipped++;
+      continue;
+    }
+
+    // 解析
+    const parsed = mb.parseBillMail(mail);
+    if (!parsed.ok) {
+      state.processed[uidKey] = { at: new Date().toISOString(), result: 'parse-failed', reason: parsed.reason };
+      out.failed++;
+      out.results.push({ uid: mail.uid, subject, status: 'parse-failed', reason: parsed.reason });
+      continue;
+    }
+
+    // 匹配持卡
+    const matched = matchMyCard(myCards, parsed);
+    if (!matched) {
+      state.processed[uidKey] = { at: new Date().toISOString(), result: 'no-card', bank: parsed.bank, cardTail: parsed.cardTail };
+      out.failed++;
+      out.results.push({ uid: mail.uid, subject, status: 'no-card', bank: parsed.bank, cardTail: parsed.cardTail });
+      continue;
+    }
+
+    // 入库
+    try {
+      const actions = applyParsed(store, parsed, matched, { dryRun: !!o.dryRun });
+      state.processed[uidKey] = {
+        at: new Date().toISOString(), result: 'ok', month: parsed.month,
+        amount: parsed.amount, myCardId: matched.card.id, subject,
+      };
+      out.imported++;
+      out.results.push({
+        uid: mail.uid, subject, status: 'ok', card: matched.card.name || matched.card.bank,
+        matchReason: matched.reason, actions,
+      });
+    } catch (e) {
+      state.processed[uidKey] = { at: new Date().toISOString(), result: 'write-failed', reason: e && e.message };
+      out.failed++;
+      out.results.push({ uid: mail.uid, subject, status: 'write-failed', reason: e && e.message });
+    }
+  }
+
+  if (!o.dryRun) saveState(store.dir, state);
+  out.ok = true;
+  return out;
+}
+
+/* 定时任务入口：静默失败（每 15 分钟一次，不该刷屏）。 */
+async function runScheduledSync(store) {
+  const cfg = loadConfig();
+  if (!cfg.enabled) return;
+  try {
+    const out = await syncBills(store, {});
+    if (out.imported > 0) {
+      console.log('[CC-Manager] 账单邮件同步完成：扫描 %d 封，导入 %d 封，跳过 %d，封失败 %d',
+        out.scanned, out.imported, out.skipped, out.failed);
+    }
+  } catch (e) {
+    console.error('[CC-Manager] 账单邮件同步失败:', e && e.message ? e.message : e);
+  }
+}
+
+module.exports = {
+  loadConfig, syncBills, runScheduledSync, matchMyCard, applyParsed,
+  loadState, saveState, statePath, BILL_SUBJECT_HINT,
+};

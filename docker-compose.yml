@@ -23,6 +23,14 @@ services:
       - TRUST_HTTPS=${TRUST_HTTPS:-0}
       # 需要人类可读的缩进 JSON（排查数据问题）时设为 1
       - PRETTY_JSON=${PRETTY_JSON:-0}
+      # 账单邮件同步（QQ 邮箱 IMAP）：授权码只走环境变量，不写入 data/ 或配置文件。
+      # 需先在 mail.qq.com「设置 → 账号与安全」开启 IMAP 服务并生成 16 位授权码。
+      - IMAP_USER=${IMAP_USER:-}
+      - IMAP_PASS=${IMAP_PASS:-}
+      # 设为 1 开启每 30 分钟自动拉取账单邮件；不设则只在页面手动触发
+      - IMAP_ENABLED=${IMAP_ENABLED:-0}
+      - IMAP_HOST=${IMAP_HOST:-imap.qq.com}
+      - IMAP_PORT=${IMAP_PORT:-993}
     restart: unless-stopped
 
 volumes:

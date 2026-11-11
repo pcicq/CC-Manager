@@ -259,6 +259,63 @@ TRUST_PROXY=1
 
 > 老数据零改动：原有的 `repaymentDay` 会自动迁移为 `repayMode=fixed + repayValue=原值`，宽限期默认 3 天。
 
+## 账单邮件同步（QQ 邮箱）
+
+从 QQ 邮箱自动抓取信用卡账单邮件，解析出**账单总额、到期还款日**与**逐笔消费明细**，
+直接写入账单流水与消费记录 —— 不用手抄账单。
+
+### 配置（一次性）
+
+1. 登录 [mail.qq.com](https://mail.qq.com) → **设置 → 账号与安全** → 开启 **IMAP/SMTP 服务**
+   （需短信验证）→ 生成 **16 位授权码**
+2. 在部署目录建 `.env`（参考 `.env.example`）：
+
+```bash
+IMAP_USER=你的QQ号@qq.com
+IMAP_PASS=上一步的16位授权码
+IMAP_ENABLED=1          # 1=每30分钟自动同步；0=只在页面手动触发
+```
+
+3. `docker compose up -d --build` 重建容器
+
+> **安全**：授权码只走环境变量，不写入 `data/` 或任何配置文件；IMAP 连接默认校验 TLS 证书
+> （防中间人窃取授权码）。QQ 邮箱默认关闭 IMAP 服务，需手动开启。
+
+### 使用
+
+首页工具栏 **「账单同步」** 按钮：
+
+| 按钮 | 行为 |
+|---|---|
+| **预演（不写库）** | 只报告「解析出了什么、匹配到哪张卡」，**不写任何数据** —— 首次配置时先用它确认解析正确 |
+| **立即同步** | 真正导入账单与消费明细 |
+
+### 匹配与幂等
+
+- **持卡匹配**：优先「卡号尾号 + 银行」双条件（尾号在不同银行间可能重复，必须同时校验银行）；
+  无尾号时退回「银行唯一匹配」；只有一张持卡时直接匹配
+- **不重复导入**：已处理的邮件 UID 记录在 `data/mailState.json`（UID 在邮箱内稳定，序号会漂移不能用），
+  重复拉取同一封邮件不会重复写库
+- **账单唯一性**：同一张卡 + 同一个出账月份只允许一条账单（与手工建账口径一致）
+- **消费去重**：按「日期 + 金额 + 摘要」判重
+
+### 各家银行邮件格式差异
+
+不同银行的邮件版式差异很大（HTML 表格 / 纯文本 / 图片版），解析规则集中在
+`server/mailbill.js` 的 `AMOUNT_RULES` / `DATE_RULES` 规则表里，收到新样本只需加规则、不必改骨架。
+
+**目前支持的识别标签**：
+
+| 类别 | 识别的标签 |
+|---|---|
+| 金额 | 本期应还金额 / 本期应还 / 账单金额 / 应还金额 / 合计金额、最低还款额、账户总余额 |
+| 日期 | 到期还款日 / 最后还款日 / 还款截止日、账单日 / 出账日 |
+| 卡号 | 尾号 1234、卡号 ****5678 |
+| 银行 | 按发件人域名与主题识别（招行/交行/农行/工行/建行/中行/中信/浦发/兴业/光大/平安/广发/民生） |
+
+> 识别不出来的邮件会在同步结果里标为「未识别到账单金额」，**不会写错数据**。
+> 把真实邮件样本给我即可补规则。
+
 ## 批量导入 CSV
 
 表头（与原版模板一致）：
@@ -282,10 +339,11 @@ TRUST_PROXY=1
 
 ## 技术栈
 
-- 后端：Node.js 原生 `http` 模块，**零 npm 依赖**（路由、JSON 存储、CSV 解析均为内置实现）
+- 后端：Node.js 原生 `http` 模块，**零 npm 依赖**（路由、JSON 存储、CSV 解析、IMAP 协议、MIME 解码均为内置实现）
 - 前端：原生 JS SPA + CSS 变量主题，无构建步骤
 - 存储：JSON 文件 + 临时文件原子写入
 - 镜像：`node:24-alpine`，非 root 用户运行，带健康检查
+- 账单邮件同步：Node 原生 `tls` 手写 IMAP4 客户端（`server/imap.js`），MIME 解码（QP/base64/GBK）同文件内实现
 
 ## 本地开发（不起容器）
 
@@ -297,14 +355,17 @@ DATA_DIR=./data node server/index.js
 
 ## 开发自检（可选）
 
-五套自动化验证脚本，均无需额外依赖（`ui-test` 需 jsdom）：
+八套自动化验证脚本，均无需额外依赖（`ui-test` 需 jsdom）：
 
 | 脚本 | 覆盖范围 | 断言数 |
 |------|---------|--------|
 | `tools/dates-test.js` | 日期引擎：账单/还款日推导、宽限期选期、预警分级、跨年闰日钳制 | 39 |
-| `tools/notify-test.js` | 提醒引擎：五通道推送、去重、年费达标判定、权益生命周期与接口边界、合并账单组、**数据文件类型安全与损坏隔离、sentLog 淘汰**、wecom 微信兼容模式转换、**SSRF IPv6 等价写法拦截 / CSV 公式注入消毒 / TRUST_PROXY 与 query token 白名单** | 216 |
+| `tools/notify-test.js` | 提醒引擎：五通道推送、去重、年费达标判定、权益生命周期与接口边界、合并账单组、**数据文件类型安全与损坏隔离、sentLog 淘汰**、wecom 微信兼容模式转换、**SSRF IPv6 等价写法拦截 / CSV 公式注入消毒 / TRUST_PROXY 与 query token 白名单** | 226 |
 | `tools/backup-test.js` | 备份导出/导入：merge 幂等、replace 全量替换、卡种四元组映射、外键回填、导入上限 | 54 |
 | `tools/qa-wecom-e2e.js` | 企业微信通道端到端：mask 回显、test 推送结构、前端 collect 一致性、卡片 DOM 归属 | 35 |
+| `tools/imap-test.js` | IMAP 客户端：TLS 连接、登录、选箱、UID 搜索/拉取、**literal 字节精确性（中文正文不截断）**、MIME 解码（QP/base64/GBK/multipart） | 22 |
+| `tools/mailbill-test.js` | 账单邮件解析：金额/日期归一、HTML 表格与纯文本、**汇总行不误判为明细**、负数转正与退款标记 | 53 |
+| `tools/mailimport-test.js` | 账单同步链路：解析→匹配持卡→写库、**幂等（重复拉取不重复写）**、账单同月唯一、dryRun 预演不落盘 | 39 |
 | `tools/ui-test.js` | 前端逻辑：页面渲染、抽屉、记一笔、补录、权益超限拦截、编辑持卡、卡种库、主题切换、**合并账单组交互（含成员移出）** | 75 |
 
 ```bash
@@ -312,6 +373,9 @@ node tools/dates-test.js             # 纯逻辑，直接跑
 node tools/notify-test.js            # 内置 mock 服务，直接跑
 node tools/backup-test.js            # 内置 mock 服务，直接跑
 node tools/qa-wecom-e2e.js           # 内置 mock 服务，直接跑
+node tools/imap-test.js              # 本地模拟 IMAP 服务器（自签证书），直接跑
+node tools/mailbill-test.js          # 纯逻辑，直接跑
+node tools/mailimport-test.js        # 本地模拟 IMAP + 临时数据目录，直接跑
 
 npm i -g jsdom                       # ui-test 需要 jsdom
 node server/index.js &               # 先起服务
@@ -346,6 +410,8 @@ NODE_PATH=<jsdom所在node_modules> node tools/ui-test.js
 | GET/POST | /api/bills | 账单流水查询/新增 |
 | PUT/DELETE | /api/bills/:id | 账单标记已还/删除 |
 | POST | /api/mycards/:id/bills/generate | 生成本期账单 |
+| POST | /api/mails/sync | 账单邮件同步（body: `{dryRun}` 预演不写库） |
+| GET | /api/mails/status | 邮箱配置状态与已处理邮件数 |
 | GET/POST | /api/billgroups | 合并账单组查询/新建（校验组内同还款日） |
 | PUT/DELETE | /api/billgroups/:id | 改组名与成员/解散组 |
 | POST | /api/mycards/:id/points | 积分抵扣开关 |

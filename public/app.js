@@ -313,6 +313,7 @@ function renderMyCards() {
     '<button class="btn" id="btn-backup-export">备份</button>' +
     '<button class="btn" id="btn-backup-import">恢复</button>' +
     '<button class="btn" id="btn-cloud-sync">云同步' + (SYNC.on ? '<span id="sync-dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:' + (SYNC._status === 'err' ? '#c0392b' : '#27ae60') + ';margin-left:5px;vertical-align:middle"></span>' : '') + '</button>' +
+    '<button class="btn" id="btn-mail-sync">账单同步</button>' +
     '<select id="filter-select" class="filter-select">' +
     option('all', '全部卡片', true) + option('repay', '本月需还款', true) + option('fee', '年费临近(30天)', true) +
     option('met', '年费已达标', true) + option('unpaid', '有未还账单', true) + option('benefit', '有剩余权益', true) +
@@ -547,6 +548,8 @@ function bindPageEvents() {
   if (myImportBtn) myImportBtn.addEventListener('click', openMyCardsImportModal);
   const bgBtn = $('#btn-billgroups', app);
   if (bgBtn) bgBtn.addEventListener('click', openBillGroupsModal);
+  const mailSyncBtn = $('#btn-mail-sync', app);
+  if (mailSyncBtn) mailSyncBtn.addEventListener('click', openMailSyncModal);
 
   const filterSel = $('#filter-select', app);
   if (filterSel) filterSel.addEventListener('change', (e) => { state.filter = e.target.value; render(); });
@@ -1283,6 +1286,72 @@ async function openNotifyModal() {
           '<span class="nh-title">' + esc(s2.title) + '</span>' + (s2.error ? '<span class="nh-time">' + esc(s2.error) + '</span>' : '') + '</div>').join(''));
     } catch (e) { showResult('<div class="badge badge-red">' + esc(e.message) + '</div>'); }
   });
+}
+
+// ---------- 弹窗：账单邮件同步 ----------
+// 从 QQ 邮箱拉取未读账单邮件，解析后写入账单与消费明细。
+// 提供「预演」模式：只报告解析结果与匹配到的持卡，不写库，用于首次配置时确认。
+async function openMailSyncModal() {
+  let st = { configured: false, enabled: false, user: '', processedCount: 0, recent: [] };
+  try { st = await api('/api/mails/status'); } catch (e) { /* 状态查询失败不阻断弹窗 */ }
+
+  const cfgHint = st.configured
+    ? '邮箱已配置：<code>' + esc(st.user || '') + '</code>（' + (st.enabled ? '每 30 分钟自动同步' : '未开启自动同步') + '）'
+    : '<span style="color:#c0392b">未配置邮箱</span> —— 需在部署环境设置 <code>IMAP_USER</code> 与 <code>IMAP_PASS</code>（QQ 邮箱 16 位授权码），重启容器后生效。';
+
+  openModal('<div class="modal-title">账单邮件同步</div>',
+    '<div style="font-size:12px;color:var(--text-2);margin-bottom:10px;line-height:1.7">' +
+    '从 QQ 邮箱拉取未读的信用卡账单邮件，自动解析账单总额、到期还款日与逐笔消费。' +
+    '<b>重复拉取不会重复导入</b>（已处理的邮件会记录在状态文件里）。</div>' +
+    '<div style="font-size:12px;margin-bottom:12px">' + cfgHint + '</div>' +
+    '<div style="font-size:12px;color:var(--text-2);margin-bottom:8px">已处理邮件：<b>' +
+    fmtInt(st.processedCount || 0) + '</b> 封</div>' +
+    '<div id="mail-sync-result" style="font-size:12px;color:var(--text-2);min-height:20px"></div>',
+    '<button class="btn" data-close>关闭</button>' +
+    '<button class="btn" id="btn-mail-dryrun">预演（不写库）</button>' +
+    '<button class="btn primary" id="btn-mail-now">立即同步</button>');
+
+  const run = async (dryRun) => {
+    const box = $('#mail-sync-result');
+    const btn = dryRun ? $('#btn-mail-dryrun') : $('#btn-mail-now');
+    btn.disabled = true;
+    box.innerHTML = '<span style="color:var(--text-2)">正在连接邮箱…</span>';
+    try {
+      const r = await api('/api/mails/sync', { method: 'POST', body: { dryRun: !!dryRun } });
+      const lines = [];
+      lines.push('<b>' + (dryRun ? '预演完成' : '同步完成') + '</b>：扫描 ' + fmtInt(r.scanned) +
+        ' 封，导入 ' + fmtInt(r.imported) + ' 封，跳过 ' + fmtInt(r.skipped) + ' 封，失败 ' + fmtInt(r.failed) + ' 封');
+      (r.results || []).slice(0, 20).forEach((x) => {
+        let detail = '';
+        if (x.status === 'ok') {
+          detail = '已导入 → ' + esc(x.card || '') + '（' + esc(x.matchReason || '') + '）';
+          (x.actions || []).forEach((a) => {
+            if (a.type === 'bill') {
+              detail += a.status === 'created'
+                ? '；账单 ' + esc(a.month) + ' ￥' + fmtMoney(a.amount)
+                : '；账单跳过（' + esc(a.reason || '') + '）';
+            } else if (a.type === 'consumptions') {
+              detail += '；消费 ' + fmtInt(a.added) + ' 条';
+            }
+          });
+        } else if (x.status === 'no-card') {
+          detail = '<span style="color:#c0392b">未匹配到持卡</span>（银行 ' + esc(x.bank || '?') + '，尾号 ' + esc(x.cardTail || '?') + '）';
+        } else {
+          detail = '<span style="color:#c0392b">' + esc(x.status) + '</span>：' + esc(x.reason || '');
+        }
+        lines.push('· ' + esc(x.subject || '(无主题)') + ' — ' + detail);
+      });
+      if ((r.results || []).length > 20) lines.push('… 其余 ' + (r.results.length - 20) + ' 条略');
+      box.innerHTML = lines.join('<br>');
+      if (!dryRun && r.imported > 0) { toast('已导入 ' + r.imported + ' 封账单邮件'); loadAll(); }
+    } catch (e) {
+      box.innerHTML = '<span style="color:#c0392b">同步失败：' + esc(e.message || e) + '</span>';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  $('#btn-mail-dryrun').addEventListener('click', () => run(true));
+  $('#btn-mail-now').addEventListener('click', () => run(false));
 }
 
 // ---------- 弹窗：合并账单组管理 ----------

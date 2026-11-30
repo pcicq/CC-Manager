@@ -87,8 +87,19 @@ input, select, textarea { font-family: inherit; font-size: 14px; }
   width: 36px; height: 36px; border: 1px solid var(--border); border-radius: 8px;
   background: var(--surface); font-size: 16px; line-height: 1;
   display: flex; align-items: center; justify-content: center;
+  position: relative;   /* 红点等绝对定位子元素的定位基准 */
 }
 .theme-toggle { color: var(--text-2); }
+
+/* 顶栏 📮 按钮：未配置邮箱时显示红点提示（点按钮即可去配置）。
+ * 用伪元素而非子 span —— 伪元素的包含块必然是按钮本身，
+ * 不依赖子元素的绝对定位链。 */
+#btn-mail { position: relative; }
+#btn-mail.needs-config::after {
+  content: ''; position: absolute; top: 2px; right: 2px;
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #c0392b; pointer-events: none;
+}
 .theme-toggle svg { display: block; }
 .theme-toggle:hover { border-color: var(--gold); color: var(--gold); }
 

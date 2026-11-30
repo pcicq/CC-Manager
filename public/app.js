@@ -231,6 +231,8 @@ async function loadAll() {
   state.voucherBrands = assets.voucherBrands;
   state.knowledge = assets.knowledge;
   state.assetStats = assets.assetStats;
+  // 邮箱账单同步状态：未配置时顶栏 📮 显示红点（提示去配置）
+  refreshMailBadge();
   // 数据已刷新：若开启了 gist 云同步，防抖后自动上传最新备份
   scheduleSyncPush();
   applyTheme(settings.theme || 'light');
@@ -248,11 +250,30 @@ function bindNav() {
   });
   $('#theme-toggle').addEventListener('click', toggleTheme);
   $('#btn-notify').addEventListener('click', openNotifyModal);
+  const mailBtn = $('#btn-mail');
+  if (mailBtn) mailBtn.addEventListener('click', openMailSyncModal);
   const logout = $('#btn-logout');
   if (logout) logout.addEventListener('click', async () => {
     try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch (e) { /* 忽略 */ }
     location.reload();
   });
+}
+
+// ---------- 邮箱账单同步：顶栏红点 ----------
+// 未配置邮箱时在顶栏 📮 上打红点，提示用户去配置（配置入口就在这个按钮里）。
+async function refreshMailBadge() {
+  const btn = $('#btn-mail');
+  if (!btn) return;
+  try {
+    const st = await api('/api/mails/status');
+    const configured = !!(st && st.configured);
+    btn.classList.toggle('needs-config', !configured);
+    btn.title = configured
+      ? '邮箱账单同步（已配置 ' + (st.user || '') + '）'
+      : '邮箱账单同步（未配置邮箱，点此填写 QQ 邮箱与授权码）';
+  } catch (e) {
+    btn.classList.remove('needs-config'); // 接口不可用不打扰用户
+  }
 }
 
 // ---------- 主题 ----------
@@ -313,7 +334,7 @@ function renderMyCards() {
     '<button class="btn" id="btn-backup-export">备份</button>' +
     '<button class="btn" id="btn-backup-import">恢复</button>' +
     '<button class="btn" id="btn-cloud-sync">云同步' + (SYNC.on ? '<span id="sync-dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:' + (SYNC._status === 'err' ? '#c0392b' : '#27ae60') + ';margin-left:5px;vertical-align:middle"></span>' : '') + '</button>' +
-    '<button class="btn" id="btn-mail-sync">账单同步</button>' +
+    '<button class="btn" id="btn-mail-sync">邮箱账单同步</button>' +
     '<select id="filter-select" class="filter-select">' +
     option('all', '全部卡片', true) + option('repay', '本月需还款', true) + option('fee', '年费临近(30天)', true) +
     option('met', '年费已达标', true) + option('unpaid', '有未还账单', true) + option('benefit', '有剩余权益', true) +

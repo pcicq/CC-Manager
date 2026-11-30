@@ -103,7 +103,11 @@ function serveStatic(req, res, pathname) {
 
   const headers = Object.assign({}, SECURITY_HEADERS, {
     'Content-Type': entry.type,
-    'Cache-Control': 'public, max-age=3600',
+    // no-cache 而非 max-age=N：浏览器每次都发条件请求，服务端比对 ETag，
+    // 内容没变返 304（不重复下载），内容变了才下发新文件。
+    // 原先用 public, max-age=3600，浏览器一小时内直接用本地缓存、不发条件请求 ——
+    // 发新版镜像后前端改动（css/js）要等缓存过期才生效，用户会看到「明明更新了却没变」。
+    'Cache-Control': 'no-cache',
     'ETag': entry.etag,
     'Vary': 'Accept-Encoding',
   });

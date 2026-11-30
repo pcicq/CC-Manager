@@ -1,5 +1,6 @@
 # CC-Manager 部署清单（群晖 NAS）
 
+> ⚠️ **仅适用于群晖 NAS。** 用 **1Panel** 部署的看 `DEPLOY-1PANEL.md`。
 > 生成时间：2026-11-30　代码版本：`284f221`（远程 `main`）
 > 完整说明见 `DEPLOY-SYNOLOGY.md`，本文只给**可直接照抄的命令**。
 

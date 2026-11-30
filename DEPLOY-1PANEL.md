@@ -1,0 +1,294 @@
+# CC-Manager 部署指南（1Panel）
+
+> 适用：1Panel 面板（V1 / V2 均可）管理的 Linux 服务器。
+> **不适用于群晖 NAS**（那是另一套路径，见 `DEPLOY-SYNOLOGY.md`）。
+
+---
+
+## 0. 先看这里：1Panel 与命令行的三个关键差异
+
+| 差异点 | 命令行 | 1Panel 面板 |
+|---|---|---|
+| compose 文件位置 | 自己指定 | `{1Panel安装目录}/1panel/docker/compose/<编排名>/`，**目录里只有 YAML，没有源码** |
+| 拉代码 | 自己 `git clone` | 编排**没有「远程仓库」来源**，只有「编辑 / 路径选择 / 模板」三种 |
+| 直接 `build: .` | 可以 | **不行** —— 编排目录里没有源码，构建必然失败 |
+
+所以 1Panel 部署有两条路，先选一条：
+
+| 路线 | 适合 | 前提 |
+|---|---|---|
+| **A. 面板拉成品镜像**（推荐） | 服务器网络受限 / 不想在服务器上构建 | 能在别处构建镜像，或能访问镜像仓库 |
+| **B. 源码放编排目录再构建** | 想让服务器直接用 GitHub 源码 | 服务器能访问 GitHub + 能拉到 node 基础镜像 |
+
+---
+
+## 1. 路线 A：面板拉成品镜像（推荐）
+
+### 1.1 在能联网的机器上构建并推送
+
+```bash
+git clone https://github.com/pcicq/CC-Manager.git
+cd CC-Manager
+
+# 构建（基础镜像可换成自己的仓库，见 §5）
+docker build -t cc-manager:1.2.4 .
+
+# 推到镜像仓库（推 Docker Hub 需先 docker login）
+docker tag cc-manager:1.2.4 hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
+docker login hkccr.ccs.tencentyun.com
+docker push hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
+```
+
+### 1.2 面板里拉镜像
+
+1. **容器 → 仓库**：若用私有仓库，点「添加」填 `hkccr.ccs.tencentyun.com` + 账号密码
+   （⚠️ http 仓库加授信需要重启 Docker 服务）
+2. **容器 → 镜像 → 拉取**：填 `hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager`，
+   标签 `1.2.4`
+   - 若服务器能直连 Docker Hub，也可以直接拉 `cc-manager`（本项目未发布到 Docker Hub，
+     所以这条不适用 —— 必须用自己推的地址）
+
+### 1.3 创建编排
+
+**容器 → 编排 → 创建编排 → 来源选「编辑」**，编排名填 `cc-manager`，
+粘贴下面这段（**只写 image，没有 build 段**）：
+
+```yaml
+services:
+  cc-manager:
+    image: hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
+    container_name: cc-manager
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - /opt/1panel/docker/compose/cc-manager/data:/app/data
+    environment:
+      - AUTH_TOKEN=换成你的令牌
+      - TZ=Asia/Shanghai
+    restart: unless-stopped
+```
+
+要改的三处：
+
+| 占位 | 怎么改 |
+|---|---|
+| `<你的命名空间>` | 你在 TCR 里的命名空间 |
+| `AUTH_TOKEN` | `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"` 生成 |
+| 数据目录 | 换成你自己的路径（见下） |
+
+**数据目录必须先建好并给权限**（容器内用 uid 1000 的 `node` 用户运行）：
+
+```bash
+sudo mkdir -p /opt/1panel/docker/compose/cc-manager/data
+sudo chown -R 1000:1000 /opt/1panel/docker/compose/cc-manager/data
+sudo chmod 755 /opt/1panel/docker/compose/cc-manager/data
+```
+
+> 也可以用 1Panel 的「容器 → 存储」创建本地存储卷，但**直接绑定目录更直观** ——
+> 你能在 1Panel 的「主机 → 文件」里直接看/改 JSON 数据文件。
+
+---
+
+## 2. 路线 B：源码放编排目录，面板里构建
+
+### 2.1 先把源码放进编排目录
+
+```bash
+cd /opt/1panel/docker/compose
+sudo git clone https://github.com/pcicq/CC-Manager.git cc-manager
+```
+
+### 2.2 面板里创建编排
+
+**容器 → 编排 → 创建编排 → 来源选「路径选择」**，
+选 `/opt/1panel/docker/compose/cc-manager/docker-compose.yml`。
+
+> 「路径选择」的关键：compose 文件在哪，**`build.context: .` 就指向哪**。
+> 仓库的 compose 文件与源码同级 → 构建上下文正确。
+
+### 2.3 改端口与令牌
+
+编辑 `/opt/1panel/docker/compose/cc-manager/docker-compose.yml`：
+
+```yaml
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - AUTH_TOKEN=换成你的令牌
+```
+
+数据卷建议改成**绑定目录**（比命名卷好在 1Panel 里能直接看文件）：
+
+```yaml
+    volumes:
+      - /opt/1panel/docker/compose/cc-manager/data:/app/data
+```
+
+建目录 + 给权限（同 §1.3）：
+
+```bash
+sudo mkdir -p /opt/1panel/docker/compose/cc-manager/data
+sudo chown -R 1000:1000 /opt/1panel/docker/compose/cc-manager/data
+```
+
+### 2.4 启动
+
+**容器 → 编排 → 找到 cc-manager → 启动**。构建日志在编排详情页里看。
+
+---
+
+## 3. 反向代理与 HTTPS（推荐）
+
+裸 IP:端口只适合局域网自用。要公网访问就走反代：
+
+1. **网站 → 创建网站 → 反向代理**
+2. 主域名填你的域名（如 `cards.example.com`）
+3. 代理地址填 `http://127.0.0.1:3000`
+4. 创建后到「网站 → 证书」申请 Let's Encrypt 免费证书，绑定到该站点
+5. 打开「网站配置 → 配置文件」，确认 `proxy_set_header` 传了真实 IP：
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+**⚠️ 走反代后必须设 `TRUST_PROXY=1`**，否则服务把反代当成客户端、
+判定「非本机访问」而拒绝一切请求。在编排的 `environment` 里加一行：
+
+```yaml
+      - TRUST_PROXY=1
+```
+
+`TRUST_PROXY=1` 且未设 `AUTH_TOKEN` 时**服务会拒绝启动**（安全设计），所以两者必须同时有。
+
+---
+
+## 4. 账单邮件同步（可选）
+
+**不用改编排文件**，页面配：
+
+1. 登录 [mail.qq.com](https://mail.qq.com) → 设置 → 账号与安全 → 开启 **IMAP/SMTP 服务**
+   → 生成 **16 位授权码**
+2. 页面首页工具栏 → **「账单同步」** → 填邮箱 + 授权码 → 勾选「每 30 分钟自动拉取」→ **保存配置**
+3. 先点「**预演（不写库）**」验证解析结果 → 再「立即同步」
+
+授权码明文存 `data/imapConfig.json`（与推送凭证同机制）—— **备份数据目录会带上它**。
+
+---
+
+## 5. Docker Hub 拉不动时（实测本机 registry-1.docker.io 已挂）
+
+`node:24-alpine` 是多架构镜像（amd64 + arm64），同步到自己的仓库**必须用 imagetools**，
+`pull + push` 只会推你当前机器的架构：
+
+```bash
+docker buildx imagetools create \
+  -t hkccr.ccs.tencentyun.com/<你的命名空间>/node:24-alpine \
+  node:24-alpine
+
+# 确认两个架构都在
+docker buildx imagetools inspect hkccr.ccs.tencentyun.com/<你的命名空间>/node:24-alpine
+```
+
+走路线 B 时，在编排的 compose 里加 build 参数：
+
+```yaml
+    build:
+      context: .
+      args:
+        BASE_IMAGE: hkccr.ccs.tencentyun.com/<你的命名空间>/node:24-alpine
+```
+
+> 走路线 A（拉成品镜像）时这一步不用管 —— 成品镜像已经构建好了。
+
+**实测记录（2026-11-30）**：`registry-1.docker.io` 拉不动；
+`hkccr.ccs.tencentyun.com` / `ccr.ccs.tencentyun.com` 正常；
+`mirror.ccs.tencentyun.com` **DNS 已解析不了**（网上文章还在推荐它，别信）。
+
+---
+
+## 6. 备份与恢复
+
+### 用 1Panel 自带备份（推荐）
+
+**计划任务 → 添加备份任务**，类型选「容器卷备份」/「指定目录备份」，
+目标 `/opt/1panel/docker/compose/cc-manager/data`，保留策略自己定。
+
+### 命令行备份
+
+```bash
+cd /opt/1panel/docker/compose/cc-manager
+sudo mkdir -p /opt/1panel/backup
+sudo docker compose exec -T cc-manager tar cf - -C /app/data . \
+  > /opt/1panel/backup/cc-manager-$(date +%Y%m%d).tar
+```
+
+恢复：
+
+```bash
+sudo docker compose up -d
+sudo docker compose exec -T cc-manager sh -c "cd /app/data && tar xf -" \
+  < /opt/1panel/backup/cc-manager-20261130.tar
+sudo docker compose restart
+```
+
+> 网页恢复：**我的持卡**页 → **恢复** → 选备份 JSON（不含提醒配置 `notify.json`）。
+
+### 升级
+
+```bash
+cd /opt/1panel/docker/compose/cc-manager
+sudo git pull                       # 路线 B
+sudo docker compose up -d --build   # 路线 B
+```
+
+路线 A 则在面板里重新拉新版镜像并「重建编排」。数据在卷里，**升级不丢数据**。
+
+---
+
+## 7. 自检
+
+```bash
+cd /opt/1panel/docker/compose/cc-manager
+TOKEN=$(grep AUTH_TOKEN docker-compose.yml | cut -d= -f2 | tr -d '" ')
+
+echo "1. 容器:"; sudo docker compose ps
+echo "2. 健康:"; curl -s http://127.0.0.1:3000/api/health; echo
+echo "3. 邮箱配置:"; curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:3000/api/mails/config; echo
+echo "4. 账单:"; curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:3000/api/bills | head -c 200; echo
+```
+
+> `/api/health` 是唯一免鉴权接口。其他接口命令行访问要带
+> `-H "Authorization: Bearer $TOKEN"`；`?token=` 只对 `GET /api/calendar.ics` 生效。
+
+---
+
+## 8. 常见问题
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 编排启动失败，报找不到源码 | 编排目录里没有源码却写了 `build: .` | 走路线 A（用 image），或走路线 B（先 clone） |
+| 容器起来但页面打不开 | 端口被占 / 未建数据目录 / 权限不对 | `docker compose logs` 看报错；`chown -R 1000:1000` 数据目录 |
+| 反代后一直跳登录页 | 反代下未设 `TRUST_PROXY=1` | 编排 environment 加 `TRUST_PROXY=1`（并确保有 `AUTH_TOKEN`） |
+| 改了数据目录后数据“消失” | 换了路径 = 换了卷 | 旧路径的数据需手动 `cp -a` 过去 |
+| 账单同步连不上邮箱 | QQ 邮箱默认关闭 IMAP | 网页端开启 IMAP 服务并生成授权码 |
+| 拉 node 镜像超时 | Docker Hub 不通 | 走 §5，用自己的仓库 |
+| 面板里改不了 compose | 编排是「本地」类型 | 编排详情 → 编辑；或直接改文件后 `docker compose up -d` |
+
+---
+
+## 9. 端口占用提醒
+
+部署前确认 3000 没被占：
+
+```bash
+sudo ss -tlnp | grep -E ':3000|:8888|:80|:443'
+```
+
+- **8888** —— 1Panel 面板默认端口，别撞
+- **80 / 443** —— 1Panel 的 OpenResty 反代会用
+- **3000** —— CC-Manager 默认，一般空闲；被占就换一个（如 `3001`）
+
+改端口时，编排的 `ports` 和反代的「代理地址」要同步改。

@@ -1,5 +1,9 @@
 # 在群晖（Synology）NAS 上部署「CC-Manager」— 局域网访问版
 
+> ⚠️ **适用范围：仅群晖 NAS（Synology DSM 7.2+）。**
+> 用 **1Panel** 面板部署的**不要看这份** → 看 `DEPLOY-1PANEL.md`。
+> 两者的目录结构、编排机制、卷管理方式完全不同，照这份做会踩空。
+
 本文档面向 Synology DSM 7.2+，目标：**在群晖上跑起来，并让家里局域网的手机/电脑都能访问**。
 项目自带 `Dockerfile`，**镜像在 NAS 上本地构建**（无需 Docker Hub 业务镜像，仅首次构建需联网拉取 `node:24-alpine` 基础镜像）。
 

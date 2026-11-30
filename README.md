@@ -35,6 +35,12 @@ docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --rest
 
 ## 部署形态
 
+| 你的环境 | 看哪份文档 |
+|---|---|
+| **1Panel 面板**（Linux 服务器） | [`DEPLOY-1PANEL.md`](DEPLOY-1PANEL.md) — 面板操作步骤、编排 YAML、反代与 HTTPS |
+| **群晖 NAS**（Synology DSM） | [`DEPLOY-SYNOLOGY.md`](DEPLOY-SYNOLOGY.md) — DSM 图形界面操作 |
+| 纯命令行 / 其他 | `docker compose up -d --build` 即可 |
+
 > 拉不动 Docker Hub 时（国内网络常见）：基础镜像可通过 `BASE_IMAGE` 指向自己的镜像仓库，
 > 无需改 Dockerfile —— 见 `DEPLOY-CHECKLIST.md`「拉不动 Docker Hub 时：用镜像仓库」。
 > 同步时务必用 `docker buildx imagetools create` 保留多架构（amd64 + arm64），

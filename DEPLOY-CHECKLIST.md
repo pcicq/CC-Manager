@@ -70,6 +70,62 @@ curl -s http://127.0.0.1:3000/api/health
 
 ---
 
+## 三·B、拉不动 Docker Hub 时：用镜像仓库（腾讯云 TCR 等）
+
+实测记录（2026-11-30，本机）：`registry-1.docker.io` **拉不动**，
+`hkccr.ccs.tencentyun.com` / `ccr.ccs.tencentyun.com` 正常（401 = 服务在，只是要认证），
+`mirror.ccs.tencentyun.com` **DNS 已解析不了**（网上文章还在推荐它，别信）。
+
+### 先同步基础镜像到你的仓库（关键：必须多架构）
+
+`node:24-alpine` 是多架构 manifest（`linux/amd64` + `linux/arm64/v8`）。
+群晖 DS920+ 是 amd64、DS220+ 是 arm64，**两个都要有**。
+
+```bash
+# ❌ 错误做法：pull+tag+push 只推当前机器的架构，另一台 NAS 会报 no matching manifest
+# ✅ 正确：imagetools create 复制整个 manifest list
+docker buildx imagetools create \
+  -t hkccr.ccs.tencentyun.com/<你的命名空间>/node:24-alpine \
+  node:24-alpine
+
+# 验证架构齐全（应同时看到 amd64 与 arm64）
+docker buildx imagetools inspect hkccr.ccs.tencentyun.com/<你的命名空间>/node:24-alpine
+```
+
+也可以在 TCR 控制台配「镜像同步」规则（服务端自动同步，省事且保持多架构）。
+
+### NAS 上构建时指定仓库
+
+```bash
+cd /volume1/docker/cc-manager
+echo "BASE_IMAGE=hkccr.ccs.tencentyun.com/<你的命名空间>/node:24-alpine" >> .env
+sudo docker compose up -d --build
+```
+
+或临时指定：`BASE_IMAGE=... sudo docker compose up -d --build`。
+
+> 私有仓库需要登录：NAS 上执行 `sudo docker login hkccr.ccs.tencentyun.com`，
+> 凭据写进 NAS 的凭据存储，不会进项目文件。
+
+### 更省事：本地构建完整镜像推过去，NAS 只负责拉
+
+NAS 现场构建要下载 node 镜像，慢且依赖网络。直接推成品更稳：
+
+```bash
+# 本地（能连 Docker Hub 的机器）
+docker build -t hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4 .
+docker login hkccr.ccs.tencentyun.com
+docker push hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
+
+# NAS 上改成只拉不构建
+# docker-compose.yml 里把 build 段注释掉，image 改成 TCR 地址
+sudo docker compose up -d
+```
+
+> ⚠️ **供应链**：指向自己的仓库 = 把基础镜像的信任从 Docker Hub 转移到你自己的 TCR。
+> 你自己控制是可控的；但团队部署时别人也在依赖你的仓库，得保证同步及时、
+> 定期核对 digest（`docker buildx imagetools inspect` 能看到 digest）。
+
 ## 四、备份与恢复（命令已实测）
 
 ```bash

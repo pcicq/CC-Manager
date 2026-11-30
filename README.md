@@ -35,6 +35,11 @@ docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --rest
 
 ## 部署形态
 
+> 拉不动 Docker Hub 时（国内网络常见）：基础镜像可通过 `BASE_IMAGE` 指向自己的镜像仓库，
+> 无需改 Dockerfile —— 见 `DEPLOY-CHECKLIST.md`「拉不动 Docker Hub 时：用镜像仓库」。
+> 同步时务必用 `docker buildx imagetools create` 保留多架构（amd64 + arm64），
+> `pull + push` 只会推当前架构，另一台 NAS 会报 `no matching manifest`。
+
 本项目以 Docker 容器形态部署（**Node.js 24 容器**），数据落在 Docker 命名卷中：
 
 | 项 | 说明 |

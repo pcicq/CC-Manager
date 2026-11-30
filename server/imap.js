@@ -326,6 +326,12 @@ function parseMessage(raw) {
   };
 }
 
+/* IMAP 日期格式：dd-Mon-yyyy（如 1-Jan-2026），用于 UID SEARCH SINCE */
+const IMAP_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function imapDate(d) {
+  return d.getDate() + '-' + IMAP_MONTHS[d.getMonth()] + '-' + d.getFullYear();
+}
+
 /* IMAP quoted string：引号内的 " 和 \ 需转义 */
 function quote(s) {
   return '"' + String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
@@ -471,11 +477,30 @@ class ImapClient {
     await this.cmd('a2', 'SELECT INBOX');
   }
 
-  /* 搜索未读邮件的 UID 列表。
-   * 用 UID SEARCH UNSEEN —— 序号会因删除邮件漂移，UID 才是稳定标识。
+  /* 搜索邮件的 UID 列表。
+   *
+   * 为什么不能只搜 UNSEEN：账单邮件往往已经被用户自己在网页端看过（变成已读），
+   * 只搜未读就永远抓不到 —— 这是实际使用中踩到的坑。
+   * 所以默认按**时间范围**搜全部邮件（SINCE），用范围控制体量，
+   * 配合「已处理 UID」记录做幂等，不重复拉取。
+   *
+   * opts:
+   *   sinceDays   —— 只搜最近 N 天的邮件（0 = 不限）
+   *   unreadOnly  —— true 时只搜未读（保持旧行为）
+   *
+   * 用 UID SEARCH 而非序号：序号会因删除邮件漂移，UID 才是稳定标识。
    */
-  async searchUnseen() {
-    const lines = await this.cmd('a3', 'UID SEARCH UNSEEN');
+  async search(opts) {
+    const o = opts || {};
+    let q = 'UID SEARCH ';
+    if (o.unreadOnly) {
+      q += 'UNSEEN ';
+    } else if (Number(o.sinceDays) > 0) {
+      const d = new Date(Date.now() - Number(o.sinceDays) * 86400000);
+      q += 'SINCE ' + imapDate(d) + ' ';
+    }
+    q += 'ALL';
+    const lines = await this.cmd('a3', q);
     const uids = [];
     for (const l of lines) {
       const m = /^\* SEARCH(.*)$/i.exec(l);
@@ -522,16 +547,35 @@ class ImapClient {
   }
 }
 
-/* 一次性抓取：连接 → 登录 → 选 INBOX → 搜未读 → 拉全文 → 断开 */
+/* 一次性抓取：连接 → 登录 → 选 INBOX → 搜索 → 拉全文 → 断开
+ *
+ * opts.sinceDays / opts.unreadOnly 传给 search()；
+ * opts.skipUids：已处理的 UID，服务端侧先滤掉，省掉整封邮件的传输。
+ *
+ * 返回 { mails, matched }：
+ *   mails   —— 实际拉下来的邮件（已排除 skipUids）
+ *   matched —— 服务器上匹配的邮件总数（含已处理的）
+ * 分开返回是必要的：否则用户看到「扫描 0 封」无从判断是「邮箱里没有邮件」
+ * 还是「邮件都处理过了」。
+ */
 async function fetchUnseen(opts) {
-  const client = new ImapClient(opts);
+  const o = opts || {};
+  const client = new ImapClient(o);
   try {
     await client.connect();
     await client.login();
     await client.selectInbox();
-    const uids = await client.searchUnseen();
+    let uids = await client.search(o);
+    const matched = uids.length;
+    if (Array.isArray(o.skipUids) && o.skipUids.length) {
+      const skip = new Set(o.skipUids.map(String));
+      uids = uids.filter((u) => !skip.has(String(u)));
+    }
     const mails = await client.fetchRaw(uids);
-    return mails.map((m) => ({ uid: m.uid, ...parseMessage(m.raw) }));
+    return {
+      mails: mails.map((m) => ({ uid: m.uid, ...parseMessage(m.raw) })),
+      matched: matched,
+    };
   } finally {
     await client.close();
   }
@@ -540,6 +584,7 @@ async function fetchUnseen(opts) {
 module.exports = {
   ImapClient, fetchUnseen, parseMessage, pickBody, pickBodiesByType, collectBodies, parseHeaders,
   decodeCharset, decodeQuotedPrintable, decodeBase64, decodeMimeWords, decodeMaybeUtf8,
+  imapDate,
   parseContentType, splitMultipart, headerParam,
   OP_TIMEOUT,
 };

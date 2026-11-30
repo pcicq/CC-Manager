@@ -105,7 +105,28 @@ function startServer(opts) {
         return;
       }
       if (cmd === 'SEARCH') {
-        const uids = state.inbox.map((m2) => m2.uid);
+        // 支持 UNSEEN / SINCE <date> / ALL 的组合，按测试需要过滤
+        let uids = state.inbox.map((m2) => m2.uid);
+        const q = arg.toUpperCase();
+        if (q.indexOf('SINCE') >= 0) {
+          // IMAP 日期格式是 '1-Nov-2026'（首字母大写、其余小写），用 [A-Za-z] 才匹配得到
+          const m = /SINCE\s+(\d{1,2})-([A-Za-z]{3})-(\d{4})/.exec(arg);
+          if (m) {
+            const months = { JAN:0,FEB:1,MAR:2,APR:3,MAY:4,JUN:5,JUL:6,AUG:7,SEP:8,OCT:9,NOV:10,DEC:11 };
+            const since = new Date(Number(m[3]), months[String(m[2]).toUpperCase()] || 0, Number(m[1])).getTime();
+            uids = uids.filter((u) => {
+              const mail = state.inbox.find((x) => x.uid === u);
+              const d = mail && mail.date ? new Date(mail.date).getTime() : Date.now();
+              return d >= since;
+            });
+          }
+        }
+        if (q.indexOf('UNSEEN') >= 0) {
+          uids = uids.filter((u) => {
+            const mail = state.inbox.find((x) => x.uid === u);
+            return mail && mail.unread;
+          });
+        }
         write('* SEARCH ' + uids.join(' ') + '\r\n');
         write(tag + ' OK SEARCH completed\r\n');
         return;

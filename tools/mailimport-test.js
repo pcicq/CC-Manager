@@ -143,7 +143,10 @@ function makeMyCard(id, bank, name) {
       check('首次导入 1 条账单', bills1 === 1, String(bills1));
       check('二次同步后账单仍为 1 条', bills2 === 1, String(bills2));
       check('二次同步后消费仍为 2 条', cons2 === 2, String(cons2));
+      // 已处理的邮件服务端侧就被滤掉（不重复拉全文），但仍计入 scanned/skipped
       check('二次同步报告为跳过', out2.imported === 0 && out2.skipped === 1, JSON.stringify({ i: out2.imported, s: out2.skipped }));
+      check('二次扫描数仍为 1（总数含已处理）', out2.scanned === 1, String(out2.scanned));
+      check('单独报告已处理数', out2.alreadyProcessed === 1, String(out2.alreadyProcessed));
     } finally {
       require('../server/imap').fetchUnseen = origFetch;
       await srv.close();

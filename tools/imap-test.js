@@ -68,7 +68,7 @@ function buildMail(opts) {
     const raw = buildMail({ subject: '招商银行信用卡账单', body: '本期应还 1234.56 元' });
     const srv = await startServer({ inbox: [{ uid: 101, raw }] });
     try {
-      const mails = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
       check('拉到 1 封邮件', mails.length === 1, String(mails.length));
       check('UID 正确', mails[0] && mails[0].uid === 101, String(mails[0] && mails[0].uid));
       check('主题解码正确', mails[0] && mails[0].subject === '招商银行信用卡账单', mails[0] && mails[0].subject);
@@ -88,7 +88,7 @@ function buildMail(opts) {
     const raw = buildMail({ body: cn, subject: '中文账单' });
     const srv = await startServer({ inbox: [{ uid: 102, raw }] });
     try {
-      const mails = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
       const got = mails[0] ? mails[0].text : '';
       check('中文正文完整无截断', got.indexOf(cn) === 0, '长度 ' + got.length + ' vs 期望 ' + cn.length);
       check('正文末尾未被截断', got.indexOf('整，') >= 0, got.slice(-20));
@@ -104,7 +104,7 @@ function buildMail(opts) {
     const rawB64 = buildMail({ body, encoding: 'base64' });
     const srv = await startServer({ inbox: [{ uid: 103, raw: rawQp }, { uid: 104, raw: rawB64 }] });
     try {
-      const mails = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
       const qp = mails.find((m) => m.uid === 103);
       const b64 = mails.find((m) => m.uid === 104);
       check('quoted-printable 解码正确', qp && qp.text.indexOf('888.88') >= 0, qp && qp.text.slice(0, 40));
@@ -129,7 +129,7 @@ function buildMail(opts) {
     const raw = Buffer.concat([Buffer.from(head, 'utf8'), gbk]);
     const srv = await startServer({ inbox: [{ uid: 105, raw }] });
     try {
-      const mails = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
       const m = mails[0];
       check('GBK 正文按 charset 解码为中文', m && m.text.indexOf('账单金额') >= 0, m && JSON.stringify(m.text));
       check('GBK 邮件不出现替换字符', m && m.text.indexOf('�') < 0, m && JSON.stringify(m.text));
@@ -173,7 +173,7 @@ function buildMail(opts) {
     ]);
     const srv = await startServer({ inbox: [{ uid: 106, raw }] });
     try {
-      const mails = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
       const m = mails[0];
       check('multipart 拆出纯文本正文', m && m.text.indexOf('纯文本账单正文') >= 0, m && JSON.stringify(m.text));
       check('multipart 拆出 HTML 正文', m && m.html.indexOf('HTML 账单正文') >= 0, m && JSON.stringify(m.html));
@@ -199,7 +199,7 @@ function buildMail(opts) {
   {
     const srv = await startServer({ inbox: [] });
     try {
-      const mails = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
       check('空邮箱返回空数组', Array.isArray(mails) && mails.length === 0, String(mails.length));
     } finally { await srv.close(); }
   }
@@ -210,7 +210,7 @@ function buildMail(opts) {
     const inbox = [1, 2, 3, 4, 5].map((n) => ({ uid: 200 + n, raw: buildMail({ body: 'mail ' + n, messageId: 'm' + n }) }));
     const srv = await startServer({ inbox });
     try {
-      const mails = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
       check('拉到 5 封', mails.length === 5, String(mails.length));
       check('UID 依次对应', mails.map((m) => m.uid).join(',') === '201,202,203,204,205', mails.map((m) => m.uid).join(','));
       check('各封正文未串行', mails.every((m, i) => m.text.indexOf('mail ' + (i + 1)) >= 0),

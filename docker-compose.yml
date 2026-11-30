@@ -7,7 +7,7 @@ services:
       # 同步多架构镜像见 DEPLOY-CHECKLIST.md「镜像仓库方案」。
       args:
         BASE_IMAGE: ${BASE_IMAGE:-node:24-alpine}
-    image: cc-manager:1.3.1
+    image: cc-manager:1.3.5
     container_name: cc-manager
     ports:
       # 只绑到宿主机回环：默认仅本机可访问，避免 Docker 的端口映射直接对所有网卡放行

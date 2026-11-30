@@ -2190,6 +2190,8 @@ async function handle(method, pathname, url, body, req) {
       enabled: cfg.enabled,
       configured: cfg.configured,
       source: cfg.source,
+      sinceDays: cfg.sinceDays,
+      unreadOnly: cfg.unreadOnly,
       // 环境变量里已配好时，前端不允许覆盖（避免用户改坏部署级预置配置）
       envLocked: cfg.source === 'env',
     });
@@ -2212,6 +2214,11 @@ async function handle(method, pathname, url, body, req) {
       next.port = (p > 0 && p < 65536) ? p : 993;
     }
     if ('enabled' in incoming) next.enabled = incoming.enabled === true || incoming.enabled === '1';
+    if ('sinceDays' in incoming) {
+      const n = parseInt(incoming.sinceDays, 10);
+      next.sinceDays = (n > 0 && n <= 365) ? n : 30;
+    }
+    if ('unreadOnly' in incoming) next.unreadOnly = incoming.unreadOnly === true || incoming.unreadOnly === '1';
     // 两者其一为空则视为未配置完整
     if (!next.user || !next.pass) next.enabled = false;
     mailimport.saveSavedConfig(store.dir, next);
@@ -2222,7 +2229,11 @@ async function handle(method, pathname, url, body, req) {
   // 用于首次配置时确认「解析结果与匹配到的持卡」是否正确。
   if (pathname === '/api/mails/sync' && method === 'POST') {
     const b = body || {};
-    const out = await mailimport.syncBills(store, { dryRun: b.dryRun === true, limit: Number(b.limit) || undefined });
+    const out = await mailimport.syncBills(store, {
+      dryRun: b.dryRun === true,
+      limit: Number(b.limit) || undefined,
+      retryUnrecognized: b.retryUnrecognized === true,
+    });
     if (!out.ok) return err(out.error || '账单同步失败');
     return json(out);
   }
@@ -2233,13 +2244,21 @@ async function handle(method, pathname, url, body, req) {
     const processed = state.processed || {};
     const uids = Object.keys(processed);
     const recent = uids.slice(-10).map((uid) => Object.assign({ uid: Number(uid) }, processed[uid]));
+    // 未识别为账单的邮件清单：用户看到「跳过 N 封」时靠这个判断漏没漏掉真账单
+    const unrecognized = uids
+      .filter((uid) => processed[uid] && processed[uid].result === 'not-bill')
+      .map((uid) => ({ uid: Number(uid), subject: processed[uid].subject || '(无主题)', from: processed[uid].from || '' }))
+      .slice(-20);
     return json({
       configured: cfg.configured,
       enabled: cfg.enabled,
       host: cfg.host,
       user: maskEmail(cfg.user),
+      sinceDays: cfg.sinceDays,
+      unreadOnly: cfg.unreadOnly,
       processedCount: uids.length,
       recent: recent,
+      unrecognized: unrecognized,
     });
   }
 

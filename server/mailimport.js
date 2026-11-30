@@ -79,8 +79,13 @@ function loadConfig(dataDir) {
   const port = parseInt(saved.port || process.env.IMAP_PORT || '993', 10) || 993;
   // enabled：前端明确设置时以其为准，否则看环境变量
   const enabledRaw = saved.enabled !== undefined ? saved.enabled : process.env.IMAP_ENABLED;
+  // 搜索范围：默认最近 30 天（含已读）。账单邮件常已被用户读过变成「已读」，
+  // 只搜未读会永远抓不到 —— 这是实际使用中踩到的坑。
+  const sinceRaw = saved.sinceDays !== undefined ? saved.sinceDays : process.env.IMAP_SINCE_DAYS;
+  const sinceDays = sinceRaw === undefined || sinceRaw === '' ? 30 : Math.max(1, Math.min(365, Number(sinceRaw) || 30));
+  const unreadOnly = saved.unreadOnly === true || saved.unreadOnly === '1';
   return {
-    user, pass, host, port,
+    user, pass, host, port, sinceDays, unreadOnly,
     enabled: enabledRaw === true || enabledRaw === '1' || enabledRaw === 1,
     configured: !!user && !!pass,
     source: envUser || envPass ? 'env' : (saved.user || saved.pass ? 'saved' : 'none'),
@@ -89,8 +94,9 @@ function loadConfig(dataDir) {
 
 /* 哪些主题/发件人算「账单邮件」—— 用来过滤掉银行的营销邮件、催收短信等。
  * 判定宽松些：宁可多进来让解析器拒绝，也别漏掉账单（漏 = 用户数据缺失）。
+ * 误判的代价只是「解析失败」并留下记录，不会写错数据；漏判的代价是账单丢失。
  */
-const BILL_SUBJECT_HINT = /账单|对账单|结单|月结|应还|还款|消费清单|交易明细|本期账/;
+const BILL_SUBJECT_HINT = /账单|对账单|结单|月结|应还|待还|还款|消费清单|消费明细|交易明细|交易记录|本期账|本期消费|出账|信用卡|信用卡账单|月度账单|电子账单|账户账单|消费提醒/;
 
 /* ---------- 状态存储 ---------- */
 
@@ -262,18 +268,44 @@ async function syncBills(store, opts) {
     return out;
   }
 
-  let mails;
+  const state = loadState(store.dir);
+
+  // 先算出「需要排除的已处理 UID」——服务端侧过滤，
+  // 已处理过的邮件不必再拉全文（省带宽与时间）。
+  let skipUids = Object.keys(state.processed || {});
+  if (o.retryUnrecognized && state.processed) {
+    // 重新扫描：清掉此前标记为「非账单」的记录
+    let cleared = 0;
+    for (const k of skipUids) {
+      if (state.processed[k] && state.processed[k].result === 'not-bill') {
+        delete state.processed[k];
+        cleared++;
+      }
+    }
+    out.retryCleared = cleared;
+    skipUids = Object.keys(state.processed || {});
+  }
+
+  let mails, matched = 0;
   try {
-    mails = await imap.fetchUnseen({
+    const r = await imap.fetchUnseen({
       host: cfg.host, port: cfg.port, user: cfg.user, pass: cfg.pass,
+      sinceDays: cfg.unreadOnly ? 0 : cfg.sinceDays,
+      unreadOnly: cfg.unreadOnly,
+      skipUids: skipUids,
     });
+    mails = r.mails || [];
+    matched = r.matched || mails.length;
   } catch (e) {
     out.error = '邮箱连接失败：' + (e && e.message ? e.message : e);
     return out;
   }
 
-  out.scanned = mails.length;
-  const state = loadState(store.dir);
+  // scanned = 服务器上匹配的邮件总数（含此前已处理的）；
+  // skipped 初始计入「此前已处理」的那些 —— 它们本次没拉取，但用户需要看到。
+  out.scanned = matched;
+  out.alreadyProcessed = matched - mails.length;
+  out.skipped = out.alreadyProcessed;
   const myCards = store.readArray('mycards');
   const limit = o.limit || 50;
 
@@ -290,8 +322,14 @@ async function syncBills(store, opts) {
     const subject = String(mail.subject || '');
     const looksBill = BILL_SUBJECT_HINT.test(subject) || BILL_SUBJECT_HINT.test(String(mail.text || '').slice(0, 500));
     if (!looksBill) {
-      state.processed[uidKey] = { at: new Date().toISOString(), result: 'not-bill' };
+      // 记下主题与发件人：否则用户只看到「跳过 N 封」，无从判断漏的是哪封账单
+      state.processed[uidKey] = {
+        at: new Date().toISOString(), result: 'not-bill',
+        subject: subject.slice(0, 120), from: String(mail.from || '').slice(0, 120),
+      };
       out.skipped++;
+      out.results.push({ uid: mail.uid, subject, from: mail.from, status: 'not-bill',
+        reason: '主题未命中账单特征（可能不是账单邮件，也可能是适配规则缺失）' });
       continue;
     }
 

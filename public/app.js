@@ -1309,6 +1309,20 @@ async function openNotifyModal() {
   });
 }
 
+// 未识别为账单的邮件清单：让用户能自己判断「漏没漏掉真账单」，
+// 而不是只看到一句「跳过 N 封」。
+function unrecognizedHtml(st) {
+  const list = (st && st.unrecognized) || [];
+  if (!list.length) return '';
+  const items = list.slice(-8).map((u) =>
+    '<li style="margin:2px 0">' + esc(u.subject || '(无主题)') +
+    (u.from ? ' <span style="color:var(--text-3)">— ' + esc(u.from) + '</span>' : '') + '</li>').join('');
+  return '<details style="font-size:12px;color:var(--text-2);margin-bottom:10px">' +
+    '<summary style="cursor:pointer">未识别为账单的邮件（' + list.length + ' 封）—— 若里面有真账单，把标题发我即可补规则</summary>' +
+    '<ul style="margin:6px 0 0 16px;padding:0">' + items + '</ul>' +
+    '</details>';
+}
+
 // ---------- 弹窗：账单邮件同步 ----------
 // 从 QQ 邮箱拉取未读账单邮件，解析后写入账单与消费明细。
 // 邮箱配置在前端填写（授权码存 data/imapConfig.json）；也可用环境变量预置（此时前端只读）。
@@ -1337,9 +1351,19 @@ async function openMailSyncModal() {
       '<div class="field" style="width:90px;margin-bottom:0"><label>端口</label>' +
       '<input id="mail-port-input" type="number" value="' + esc(cfg.port || 993) + '" style="width:100%"></div>' +
       '</div>' +
-      '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:10px;cursor:pointer">' +
+      '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:8px;cursor:pointer">' +
       '<input id="mail-enabled-input" type="checkbox"' + (cfg.enabled ? ' checked' : '') + '>' +
       '每 30 分钟自动拉取账单邮件</label>' +
+      '<div style="font-size:12px;color:var(--text-2);margin-bottom:6px"><b>搜索范围</b></div>' +
+      '<div style="display:flex;gap:8px;margin-bottom:6px;align-items:center">' +
+      '<label style="display:flex;align-items:center;gap:5px;font-size:12px;white-space:nowrap;cursor:pointer">' +
+      '<input id="mail-unreadonly-input" type="checkbox"' + (cfg.unreadOnly ? ' checked' : '') + '>只看未读</label>' +
+      '<div class="field" style="flex:1;margin-bottom:0"><label>最近天数（含已读）</label>' +
+      '<input id="mail-since-input" type="number" min="1" max="365" value="' + esc(cfg.sinceDays || 30) + '" style="width:100%"></div>' +
+      '</div>' +
+      '<div style="font-size:11px;color:var(--text-3);margin-bottom:10px;line-height:1.6">' +
+      '账单邮件常已被你在网页端读过变成「已读」，默认按最近天数搜全部邮件（含已读）。' +
+      '勾选「只看未读」则仅抓未读。</div>' +
       '<div style="font-size:11px;color:var(--text-3);margin-bottom:10px;line-height:1.6">' +
       '授权码获取：登录 mail.qq.com → 设置 → 账号与安全 → 开启 IMAP/SMTP 服务 → 生成 16 位授权码。' +
       '授权码以明文存于 data/ 目录（与推送凭证一致），<b>备份 data/ 时会带上它</b>。</div>' +
@@ -1357,8 +1381,10 @@ async function openMailSyncModal() {
     cfgHtml +
     '<div style="font-size:12px;color:var(--text-2);margin-bottom:8px">已处理邮件：<b>' +
     fmtInt(st.processedCount || 0) + '</b> 封</div>' +
+    unrecognizedHtml(st) +
     '<div id="mail-sync-result" style="font-size:12px;color:var(--text-2);min-height:20px"></div>',
     '<button class="btn" data-close>关闭</button>' +
+    '<button class="btn" id="btn-mail-retry">重新扫描未识别</button>' +
     '<button class="btn" id="btn-mail-dryrun">预演（不写库）</button>' +
     '<button class="btn primary" id="btn-mail-now">立即同步</button>');
 
@@ -1373,6 +1399,8 @@ async function openMailSyncModal() {
         host: $('#mail-host-input').value.trim(),
         port: Number($('#mail-port-input').value),
         enabled: $('#mail-enabled-input').checked,
+        sinceDays: Number($('#mail-since-input').value),
+        unreadOnly: $('#mail-unreadonly-input').checked,
       };
       await api('/api/mails/config', { method: 'PUT', body: body });
       toast('邮箱配置已保存');
@@ -1384,16 +1412,31 @@ async function openMailSyncModal() {
     }
   });
 
-  const run = async (dryRun) => {
+  const run = async (dryRun, retryUnrecognized) => {
     const box = $('#mail-sync-result');
     const btn = dryRun ? $('#btn-mail-dryrun') : $('#btn-mail-now');
     btn.disabled = true;
+    if (retryUnrecognized && $('#btn-mail-retry')) $('#btn-mail-retry').disabled = true;
     box.innerHTML = '<span style="color:var(--text-2)">正在连接邮箱…</span>';
     try {
-      const r = await api('/api/mails/sync', { method: 'POST', body: { dryRun: !!dryRun } });
+      const r = await api('/api/mails/sync', {
+        method: 'POST', body: { dryRun: !!dryRun, retryUnrecognized: !!retryUnrecognized },
+      });
       const lines = [];
       lines.push('<b>' + (dryRun ? '预演完成' : '同步完成') + '</b>：扫描 ' + fmtInt(r.scanned) +
         ' 封，导入 ' + fmtInt(r.imported) + ' 封，跳过 ' + fmtInt(r.skipped) + ' 封，失败 ' + fmtInt(r.failed) + ' 封');
+      if (r.alreadyProcessed) {
+        lines.push('　（其中 ' + fmtInt(r.alreadyProcessed) + ' 封此前已处理过，未重复拉取）');
+      }
+      if (r.retryCleared) {
+        lines.push('　（已清除 ' + fmtInt(r.retryCleared) + ' 封「未识别」标记，重新扫描）');
+      }
+      if (r.alreadyProcessed) {
+        lines.push('　（其中 ' + fmtInt(r.alreadyProcessed) + ' 封此前已处理过，未重复拉取）');
+      }
+      if (r.retryCleared) {
+        lines.push('　（已清除 ' + fmtInt(r.retryCleared) + ' 封「未识别」标记，重新扫描）');
+      }
       (r.results || []).slice(0, 20).forEach((x) => {
         let detail = '';
         if (x.status === 'ok') {
@@ -1407,6 +1450,8 @@ async function openMailSyncModal() {
               detail += '；消费 ' + fmtInt(a.added) + ' 条';
             }
           });
+        } else if (x.status === 'not-bill') {
+          detail = '<span style="color:var(--text-3)">未识别为账单邮件</span>（若它是账单，把标题发我补规则）';
         } else if (x.status === 'no-card') {
           detail = '<span style="color:#c0392b">未匹配到持卡</span>（银行 ' + esc(x.bank || '?') + '，尾号 ' + esc(x.cardTail || '?') + '）';
         } else {
@@ -1421,10 +1466,13 @@ async function openMailSyncModal() {
       box.innerHTML = '<span style="color:#c0392b">同步失败：' + esc(e.message || e) + '</span>';
     } finally {
       btn.disabled = false;
+      if (retryUnrecognized && $('#btn-mail-retry')) $('#btn-mail-retry').disabled = false;
     }
   };
   $('#btn-mail-dryrun').addEventListener('click', () => run(true));
   $('#btn-mail-now').addEventListener('click', () => run(false));
+  const retryBtn = $('#btn-mail-retry');
+  if (retryBtn) retryBtn.addEventListener('click', () => run(false, true));
 }
 
 // ---------- 弹窗：合并账单组管理 ----------

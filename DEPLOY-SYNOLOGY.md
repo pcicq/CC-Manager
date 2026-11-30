@@ -14,8 +14,8 @@
 |------|-----|------|
 | 服务名 / 容器名 | `cc-manager` / `cc-manager` | compose 中已固定 |
 | 访问端口 | `3000` | 群晖自身占用 5000/5001/80/443，3000 通常空闲 |
-| 数据位置 | Docker 命名卷 `cc-manager-data` → 容器内 `/app/data` | **不要**随意删除该卷 |
-| 命名卷落盘位置 | `/volume1/@docker/volumes/cc-manager-data/_data/` | 用 `sudo docker volume inspect cc-manager-data` 查 `Mountpoint` 最准 |
+| 数据位置 | Docker 命名卷 → 容器内 `/app/data` | **不要**随意删除该卷 |
+| 命名卷实际名称 | `cc-manager_cc-manager-data` | compose 会自动加**项目名前缀**（项目名默认取源码目录名）。用 `sudo docker volume ls \| grep cc-manager-data` 确认 |
 | 建议源码目录 | `/volume1/docker/cc-manager` | 群晖 Docker 的标准存放位置 |
 | 运行用户 | `node`（uid 1000，非 root） | 绑定目录挂载时必须给 1000 权限，见 §5 |
 | 首次启动 | 自动写入 83 张卡种库示例数据 | 无需任何人工配置 |
@@ -194,6 +194,12 @@ sudo docker compose up -d --build     # 更新代码后重新构建
 
 ---
 
+> ⚠️ **macOS Docker Desktop 上有坑**：Desktop 的端口转发走 userland proxy，
+> 容器看到的客户端源地址**不是回环**，所以「未设 AUTH_TOKEN 时仅允许本机访问」的判定会失败，
+> 表现为：浏览器访问直接跳登录页（403 needToken），哪怕你就在本机。
+> **Linux / 群晖上无此问题**（DNAT 保留回环语义）。
+> 万一遇到，设个 `AUTH_TOKEN` 即可（见 §3.1）。
+
 ## 4. 局域网访问验证
 
 1. 在**局域网内另一台设备**（手机/电脑，别用 NAS 本机）打开：
@@ -230,6 +236,13 @@ sudo docker compose up -d --build     # 更新代码后重新构建
 
 compose 里 `volumes: - cc-manager-data:/app/data` 就是命名卷，**无需任何权限配置**，
 容器内 `node` 用户对卷有完整读写权限。备份、升级都最省心，**建议保持默认**。
+
+> ⚠️ **卷的实际名字带项目名前缀**：compose 会把 `cc-manager-data` 变成
+> `cc-manager_cc-manager-data`（前缀 = 项目名，项目名默认取源码目录名）。
+> 所以 `docker volume rm cc-manager-data` 会报「no such volume」。
+> 查真实名字：`sudo docker volume ls | grep cc-manager-data`。
+> **备份/恢复命令请用本文档给的 `docker compose exec` 写法** —— 它走容器内路径
+> `/app/data`，不依赖宿主机上的卷名，改项目名也不会失效。
 
 ### 方案二：绑定到可见目录（想直接用 File Station 看/改 JSON 时）
 
@@ -329,24 +342,36 @@ sudo chmod 755 /volume1/docker/cc-manager/data
 ### 8.1 备份数据（命名卷）
 
 ```bash
+cd /volume1/docker/cc-manager
 sudo mkdir -p /volume1/docker/backup
 
-# 直拷法（推荐，命名卷在宿主机上就是普通目录，不依赖任何镜像）
-sudo cp -a /volume1/@docker/volumes/cc-manager-data/_data/. /volume1/docker/backup/cc-manager-$(date +%Y%m%d)/
+# 容器内打包（推荐）：走容器内固定路径 /app/data，
+# 不依赖宿主机卷名（compose 会给卷加项目名前缀，写死卷名容易踩空）
+sudo docker compose exec -T cc-manager tar cf - -C /app/data . \
+  > /volume1/docker/backup/cc-manager-$(date +%Y%m%d).tar
+
+# 确认产物非空
+ls -lh /volume1/docker/backup/cc-manager-*.tar
 ```
 
+> 直拷法也能用，但**必须先查真实卷名**（带项目名前缀）：
+> `VOL=$(sudo docker volume ls -q | grep cc-manager-data)`，
+> 然后 `sudo cp -a /volume1/@docker/volumes/$VOL/_data/. /volume1/docker/backup/xxx/`。
+
 也可以在网页上直接备份：**我的持卡**页 → **备份** → 下载
-`cc-manager-backup-日期.json`（含持卡、消费、权益、账单、账单组，不含提醒配置）。
+`cc-manager-backup-日期.json`（含持卡、消费、权益、账单、账单组，**不含提醒配置 notify.json**）。
 
 ### 8.2 恢复
 
 两种方式：
 
 ```bash
-# 方式一：文件级恢复（整卷回滚）
-sudo docker compose down
-sudo cp -a /volume1/docker/backup/cc-manager-20261014/. /volume1/@docker/volumes/cc-manager-data/_data/
+# 方式一：文件级恢复（整卷回滚，走容器内路径）
+cd /volume1/docker/cc-manager
 sudo docker compose up -d
+sudo docker compose exec -T cc-manager sh -c "cd /app/data && tar xf -" \
+  < /volume1/docker/backup/cc-manager-20261130.tar
+sudo docker compose restart
 ```
 
 网页恢复：**我的持卡**页 → **恢复** → 选择备份 JSON → 模式选 `merge`（默认，按 id 去重追加）
@@ -372,12 +397,22 @@ sudo docker compose logs -f          # 确认正常
 cd /volume1/docker/cc-manager
 sudo docker compose down
 
-# 把旧卷的数据拷进新卷
-sudo docker volume create cc-manager-data
-sudo docker run --rm \
-  -v guanka-data:/from -v cc-manager-data:/to \
-  alpine sh -c "cp -a /from/. /to/"
+# ① 查旧卷的真实名字（老卷同样带项目名前缀，不能直接写 guanka-data）
+sudo docker volume ls | grep guanka-data
+# 输出形如：local  guanka-data_guanka-data
+#   ↑ 项目名前缀        ↑ 卷名（取决于你当初的源码目录名）
 
+# ② 查新卷的真实名字
+NEW_VOL=$(sudo docker volume ls -q | grep cc-manager-data)
+# 若为空说明新卷还没建：先 sudo docker compose up -d 再 down，或 sudo docker volume create cc-manager_cc-manager-data
+
+# ③ 把旧卷的数据拷进新卷（OLD_VOL 换成第 ① 步查到的完整名字）
+OLD_VOL=guanka-data_guanka-data      # ← 按实际查到的改
+sudo docker run --rm \
+  -v "$OLD_VOL":/from -v "$NEW_VOL":/to \
+  node:24-alpine sh -c "cp -a /from/. /to/"
+
+# ④ 启动新实例
 sudo docker compose up -d
 sudo docker compose logs -f    # 确认正常
 ```
@@ -385,7 +420,7 @@ sudo docker compose logs -f    # 确认正常
 确认新实例数据无误后，可删除旧卷释放空间（**不可恢复，务必先验证**）：
 
 ```bash
-sudo docker volume rm guanka-data
+sudo docker volume ls -q | grep guanka-data | xargs -r sudo docker volume rm
 ```
 
 > 不想迁移也行：进入网页「我的持卡」→ **备份** 下载 JSON → 部署新版本后用 **恢复** 导入。

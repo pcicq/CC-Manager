@@ -101,6 +101,11 @@ digest: sha256:e572fe9abeddba07abaf7dd22ebff05691f8095ec96c3fc881de849e294513dd
 
 > 拉下来的镜像会自动选对架构（服务器 amd64 就取 amd64 那份，arm64 同理）。
 
+> ⚠️ **升级后浏览器可能还显示旧界面** —— 浏览器缓存了旧的 css/js。
+> 强制刷新：**Mac `Cmd+Shift+R` / Windows `Ctrl+Shift+R`**。
+> 1.3.1 起静态资源改用 `Cache-Control: no-cache` + ETag 条件请求，
+> 内容变了会自动失效，之后不用再手动强刷。
+
 ### 1.3 备用：不配仓库，直接导入 tar
 
 不想在面板里配仓库认证的话，用本地构建好的 tar：

@@ -2195,10 +2195,6 @@ async function handle(method, pathname, url, body, req) {
     });
   }
   if (pathname === '/api/mails/config' && method === 'PUT') {
-    const cfg = mailimport.loadConfig(store.dir);
-    if (cfg.source === 'env') {
-      return err('邮箱由环境变量预置（IMAP_USER / IMAP_PASS），请修改部署环境变量后重建容器', 409);
-    }
     const incoming = body || {};
     const saved = mailimport.loadSavedConfig(store.dir);
     const next = Object.assign({}, saved);

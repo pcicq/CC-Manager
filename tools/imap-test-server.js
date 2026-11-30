@@ -150,7 +150,8 @@ function startServer(opts) {
 
   return new Promise((resolve, reject) => {
     server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    // 容器内测试需要容器能访问宿主上的模拟服务器 → 允许绑 0.0.0.0
+    server.listen(0, o.host || '127.0.0.1', () => {
       const port = server.address().port;
       resolve({
         port,

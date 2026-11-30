@@ -1302,8 +1302,8 @@ async function openMailSyncModal() {
   const locked = !!cfg.envLocked;
   const cfgHtml = locked
     ? '<div style="font-size:12px;color:var(--text-2);padding:10px;background:var(--bg-2);border-radius:6px;margin-bottom:12px">' +
-      '邮箱由<b>部署环境变量</b>预置（IMAP_USER / IMAP_PASS），前端不可修改。' +
-      '如需改用页面配置，请清空环境变量后重建容器。</div>'
+      '邮箱凭据由<b>部署环境变量</b>预置（IMAP_USER / IMAP_PASS），此处不可修改。' +
+      '服务器与端口仍可在此调整。</div>'
     : '<div style="font-size:12px;color:var(--text-2);margin-bottom:6px">' +
       '<b>邮箱配置</b>（保存后立即生效，无需重启容器）</div>' +
       '<div class="field" style="margin-bottom:8px"><label>QQ 邮箱地址</label>' +

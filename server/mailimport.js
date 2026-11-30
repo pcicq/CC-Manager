@@ -69,9 +69,12 @@ function loadConfig(dataDir) {
   const saved = dataDir ? loadSavedConfig(dataDir) : {};
   const envUser = String(process.env.IMAP_USER || '').trim();
   const envPass = String(process.env.IMAP_PASS || '').trim();
-  // 前端配置优先；前端为空时回退环境变量
-  const user = String(saved.user || envUser).trim();
-  const pass = String(saved.pass || envPass).trim();
+  // 凭据（user/pass）：环境变量优先于前端保存 ——
+  // 用户既然用环境变量预置了凭据，就不该被页面配置悄悄顶掉（部署级配置优先）。
+  // 其他项（host/port/enabled）：前端优先，环境变量只作默认值 ——
+  // 自建邮件服务器、临时开关这类需求页面改更方便。
+  const user = envUser || String(saved.user || '').trim();
+  const pass = envPass || String(saved.pass || '').trim();
   const host = String(saved.host || process.env.IMAP_HOST || 'imap.qq.com').trim();
   const port = parseInt(saved.port || process.env.IMAP_PORT || '993', 10) || 993;
   // enabled：前端明确设置时以其为准，否则看环境变量
@@ -80,7 +83,7 @@ function loadConfig(dataDir) {
     user, pass, host, port,
     enabled: enabledRaw === true || enabledRaw === '1' || enabledRaw === 1,
     configured: !!user && !!pass,
-    source: saved.user || saved.pass ? 'saved' : (envUser || envPass ? 'env' : 'none'),
+    source: envUser || envPass ? 'env' : (saved.user || saved.pass ? 'saved' : 'none'),
   };
 }
 
@@ -255,7 +258,7 @@ async function syncBills(store, opts) {
   const out = { ok: false, scanned: 0, imported: 0, skipped: 0, failed: 0, results: [], error: '' };
 
   if (!cfg.configured) {
-    out.error = '未配置邮箱（需设置 IMAP_USER 与 IMAP_PASS 环境变量）';
+    out.error = '未配置邮箱（请在页面「账单同步」里填写 QQ 邮箱与授权码）';
     return out;
   }
 

@@ -128,12 +128,23 @@ function setup(dir) {
       check('source=env', get.body.source === 'env', get.body.source);
       check('configured=true', get.body.configured === true);
 
+      // 凭据被 env 锁定：前端不能改 user/pass
       const put = await routes.handle('PUT', '/api/mails/config', new URL('http://x/api/mails/config'), {
         user: 'other@qq.com', pass: 'otherpass',
       });
-      check('PUT 被拒（409）', put.status === 409, String(put.status));
-      check('拒绝时给出原因', /环境变量/.test(put.body.error || ''), put.body.error);
-      check('未写入配置文件', !fs.existsSync(path.join(dir, 'imapConfig.json')));
+      check('凭据 PUT 生效但 env 仍优先', put.body.ok === true, JSON.stringify(put.body));
+      const after = mailimport.loadConfig(dir);
+      check('env 的 user 未被前端顶掉', after.user === 'envuser@qq.com', after.user);
+      check('env 的 pass 未被前端顶掉', after.pass === 'envpass12345678', after.pass);
+      check('source 仍为 env', after.source === 'env', after.source);
+      // host/port 仍可前端改（自建邮件服务器场景）
+      await routes.handle('PUT', '/api/mails/config', new URL('http://x/api/mails/config'), {
+        host: 'mail.internal.corp', port: 1143,
+      });
+      const after2 = mailimport.loadConfig(dir);
+      check('host 可前端修改', after2.host === 'mail.internal.corp', after2.host);
+      check('port 可前端修改', after2.port === 1143, String(after2.port));
+      check('凭据仍为 env 的', after2.user === 'envuser@qq.com', after2.user);
     } finally {
       if (oldUser === undefined) delete process.env.IMAP_USER; else process.env.IMAP_USER = oldUser;
       if (oldPass === undefined) delete process.env.IMAP_PASS; else process.env.IMAP_PASS = oldPass;
@@ -153,8 +164,9 @@ function setup(dir) {
       // 直接写配置文件（模拟历史遗留：先用环境变量，后来又在页面配过）
       mailimport.saveSavedConfig(dir, { user: 'saved@qq.com', pass: 'savedpass123456', enabled: false });
       const cfg = mailimport.loadConfig(dir);
-      check('前端配置优先', cfg.user === 'saved@qq.com', cfg.user);
-      check('source=saved', cfg.source === 'saved', cfg.source);
+      check('env 凭据优先于前端保存', cfg.user === 'envuser@qq.com', cfg.user);
+      check('source=env', cfg.source === 'env', cfg.source);
+      check('host 仍以前端保存优先', cfg.host === 'imap.qq.com', cfg.host);
     } finally {
       if (oldUser === undefined) delete process.env.IMAP_USER; else process.env.IMAP_USER = oldUser;
       if (oldPass === undefined) delete process.env.IMAP_PASS; else process.env.IMAP_PASS = oldPass;

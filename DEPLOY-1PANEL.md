@@ -24,29 +24,61 @@
 
 ## 1. 路线 A：面板拉成品镜像（推荐）
 
-### 1.1 在能联网的机器上构建并推送
+### 1.1 在本地构建镜像
+
+**如果 1Panel 服务器是 x86_64**（绝大多数 Linux VPS 是）——本地 Mac 是 arm64，
+必须交叉构建，否则推过去是 arm64 镜像，服务器拉下来直接 `exec format error`：
 
 ```bash
-git clone https://github.com/pcicq/CC-Manager.git
 cd CC-Manager
 
-# 构建（基础镜像可换成自己的仓库，见 §5）
-docker build -t cc-manager:1.2.4 .
+# 交叉构建 amd64 并载入本地（Docker Desktop 的 buildx 自带 QEMU，能跑）
+docker buildx build --builder desktop-linux --platform linux/amd64 --load \
+  -t cc-manager:1.2.4-amd64 .
 
-# 推到镜像仓库（推 Docker Hub 需先 docker login）
-docker tag cc-manager:1.2.4 hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
+# 导出成 tar，1Panel 可直接导入
+mkdir -p dist
+docker save cc-manager:1.2.4-amd64 -o dist/cc-manager-1.2.4-amd64.tar
+```
+
+**如果服务器是 arm64**（软路由、ARM 小主机）：去掉 `--platform` 参数即可：
+
+```bash
+docker build -t cc-manager:1.2.4-arm64 .
+docker save cc-manager:1.2.4-arm64 -o dist/cc-manager-1.2.4-arm64.tar
+```
+
+**不确定服务器架构？** 先查：
+
+```bash
+uname -m    # x86_64 → amd64；aarch64 → arm64
+```
+
+**一次出两个架构**（推镜像仓库时用，OCI 格式不能直接 `docker load`）：
+
+```bash
+docker buildx build --builder desktop-linux \
+  --platform linux/amd64,linux/arm64 \
+  --output type=oci,dest=dist/cc-manager-multi.tar .
+
+# 推到仓库（多架构只能 push，不能 load）
+docker tag cc-manager:1.2.4-amd64 hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
 docker login hkccr.ccs.tencentyun.com
 docker push hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
 ```
 
-### 1.2 面板里拉镜像
+> `--builder desktop-linux` 是必需的：默认的 `buildkit` builder 会往
+> `~/.docker/buildx/activity/` 写状态文件，在受限环境下会报
+> `operation not permitted`。若 `desktop-linux` 不存在，`docker buildx create --use desktop-linux`。
 
-1. **容器 → 仓库**：若用私有仓库，点「添加」填 `hkccr.ccs.tencentyun.com` + 账号密码
-   （⚠️ http 仓库加授信需要重启 Docker 服务）
-2. **容器 → 镜像 → 拉取**：填 `hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager`，
-   标签 `1.2.4`
-   - 若服务器能直连 Docker Hub，也可以直接拉 `cc-manager`（本项目未发布到 Docker Hub，
-     所以这条不适用 —— 必须用自己推的地址）
+### 1.2 面板里导入镜像（推荐，不依赖镜像仓库）
+
+1. 把 `dist/cc-manager-1.2.4-amd64.tar` 上传到 1Panel 服务器（面板「主机 → 文件」）
+2. **容器 → 镜像 → 导入**：选那个 tar 文件，等进度条走完
+3. 导入后镜像列表里能看到 `cc-manager:1.2.4-amd64`
+
+> 也可以走「容器 → 仓库 → 添加」+「镜像 → 拉取」，但私有仓库加授信可能需要重启
+> Docker 服务，且多架构要选对 tag。**导入 tar 更直接。**
 
 ### 1.3 创建编排
 
@@ -56,7 +88,7 @@ docker push hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
 ```yaml
 services:
   cc-manager:
-    image: hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.2.4
+    image: cc-manager:1.2.4-amd64
     container_name: cc-manager
     ports:
       - "127.0.0.1:3000:3000"
@@ -72,7 +104,7 @@ services:
 
 | 占位 | 怎么改 |
 |---|---|
-| `<你的命名空间>` | 你在 TCR 里的命名空间 |
+| `image:` | 导入 tar 得到的 tag（`cc-manager:1.2.4-amd64`）；走镜像仓库则填仓库地址 |
 | `AUTH_TOKEN` | `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"` 生成 |
 | 数据目录 | 换成你自己的路径（见下） |
 

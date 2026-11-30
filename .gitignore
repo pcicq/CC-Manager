@@ -30,3 +30,6 @@ Thumbs.db
 .idea/
 .vscode/
 .backup-test-data/
+
+# 本地构建产物（镜像 tar），不入库
+dist/

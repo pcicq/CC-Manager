@@ -295,7 +295,14 @@ async function main() {
   check('达标卡 feeAlert = 本年豁免（旧逻辑恒「正常」）', computed.feeAlert === '本年豁免', String(computed.feeAlert));
   check('payment 含 payDaysLeft/dueDate（提醒引擎依赖）', Number.isFinite(computed.payment.payDaysLeft) && /^\d{4}-\d{2}-\d{2}$/.test(computed.payment.dueDate), JSON.stringify(computed.payment));
   // 刚性年费未达标卡（永不豁免）：预警应随倒计时分级 —— 年费日定在 5 天后 → 「7天内」
-  const soonMc = Object.assign({}, feeMc, { id: 'mc_soon', waiverType: '刚性', feeMonth: 10, feeDay: new Date().getDate() + 5 });
+  // 注意：不要用 getDate()+5 —— 月末会溢出成无效日期（如 30 号 +5 = 35 号），
+  // 倒计时会算成几百天，分级断言随之失效。改成构造「5 天后」的真实日期。
+  const soonDate = new Date();
+  soonDate.setDate(soonDate.getDate() + 5);
+  const soonMc = Object.assign({}, feeMc, {
+    id: 'mc_soon', waiverType: '刚性',
+    feeMonth: soonDate.getMonth() + 1, feeDay: soonDate.getDate(),
+  });
   const soon = routes._internals.computeMyCard(soonMc, new Date());
   check('未达标卡 feeAlert 随倒计时分级（5 天 → 7天内）', soon.feeAlert === '7天内', String(soon.feeAlert) + ' feeDays=' + soon.feeDays);
   // 免年费卡无论倒计时多少都显示「本年豁免」（上一条已验证）；这里补验达标(手工)路径
@@ -362,7 +369,12 @@ async function main() {
     check('导入脏月份 2026-13 被丢弃、合法 2026-06 保留', impBills.length === 1 && impBills[0].month === '2026-06', JSON.stringify(impBills.map((b) => b.month)));
     // bills/generate 显式传脏月份 → 回落引擎计算的合法月份
     const genBad = await routes.handle('POST', '/api/mycards/mc_deltest/bills/generate', new URL('http://x/p'), { month: '2026-13' });
-    check('generate 脏月份被忽略并回落合法 billMonth', genBad && genBad.status === 201 && /^\d{4}-(0[1-9]|1[0-2])$/.test(genBad.body.month), JSON.stringify(genBad && genBad.body));
+    // 回落月份可能与上面刚建的账单撞上 → 命中「同卡同月不重复建」的幂等分支返回 200；
+    // 未撞上则新建返回 201。两种都是正确行为，故断言不写死状态码，只校验月份合法。
+    check('generate 脏月份被忽略并回落合法 billMonth',
+      genBad && (genBad.status === 201 || genBad.status === 200)
+        && /^\d{4}-(0[1-9]|1[0-2])$/.test(genBad.body.month),
+      JSON.stringify(genBad && { status: genBad.status, body: genBad.body }));
     store4.write('mycards', []);
     store4.write('bills', []);
   }

@@ -86,7 +86,7 @@ docker buildx build --builder desktop-linux \
 
 ```
 hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.0
-digest: sha256:c4e7c2c4ddae04769bd5bf7909270b7649e9c6ac0c71066269b09fec538b5d44
+digest: sha256:190b4a7877d841be244d131a7955fca70a8ebb46b620397c703e0a08dfd99175
 ```
 
 面板里操作：

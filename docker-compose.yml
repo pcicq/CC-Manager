@@ -7,7 +7,7 @@ services:
       # 同步多架构镜像见 DEPLOY-CHECKLIST.md「镜像仓库方案」。
       args:
         BASE_IMAGE: ${BASE_IMAGE:-node:24-alpine}
-    image: cc-manager:1.3.5
+    image: cc-manager:1.4.0
     container_name: cc-manager
     ports:
       # 只绑到宿主机回环：默认仅本机可访问，避免 Docker 的端口映射直接对所有网卡放行
@@ -37,6 +37,12 @@ services:
       - IMAP_ENABLED=${IMAP_ENABLED:-0}
       - IMAP_HOST=${IMAP_HOST:-imap.qq.com}
       - IMAP_PORT=${IMAP_PORT:-993}
+      # 账单所在文件夹与搜索范围：环境变量预置凭据后前端配置区会变只读，
+      # 这两项必须在容器环境变量里给全，否则只能扫 INBOX 最近 30 天。
+      # QQ 邮箱信用卡文件夹是 modified UTF-7，含 & 字符，值必须加引号。
+      - IMAP_MAILBOX="${IMAP_MAILBOX:-INBOX}"
+      - IMAP_SINCE_DAYS=${IMAP_SINCE_DAYS:-30}
+      - IMAP_SUBJECT_KEYWORD=${IMAP_SUBJECT_KEYWORD:-电子账单}
     restart: unless-stopped
 
 volumes:

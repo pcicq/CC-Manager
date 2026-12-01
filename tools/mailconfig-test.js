@@ -209,6 +209,80 @@ function setup(dir) {
   }
 
   console.log('');
+  console.log('=== 9. 主题关键词过滤配置 ===');
+  {
+    const dir = makeDir();
+    setup(dir);
+    const cfg = mailimport.loadConfig(dir);
+    check('默认仅按「电子账单」过滤', cfg.subjectKeyword === '电子账单', JSON.stringify(cfg.subjectKeyword));
+
+    await routes.handle('PUT', '/api/mails/config', new URL('http://x/api/mails/config'), {
+      user: '12345678@qq.com', pass: 'abcdefghijklmnop', enabled: true, subjectKeyword: '电子账单',
+    });
+    const after = mailimport.loadConfig(dir);
+    check('PUT 后主题关键词生效', after.subjectKeyword === '电子账单', after.subjectKeyword);
+    const get = await routes.handle('GET', '/api/mails/config', new URL('http://x/api/mails/config'), {});
+    check('GET 回传主题关键词', get.body.subjectKeyword === '电子账单', get.body.subjectKeyword);
+
+    // 清空 = 关闭该条件
+    await routes.handle('PUT', '/api/mails/config', new URL('http://x/api/mails/config'), {
+      subjectKeyword: '   ',
+    });
+    const cleared = mailimport.loadConfig(dir);
+    check('清空后主题关键词为空（关闭过滤）', cleared.subjectKeyword === '', JSON.stringify(cleared.subjectKeyword));
+
+    fs.rmSync(dir, { recursive: true, force: true });
+
+    // 环境变量预置（.env 里 IMAP_SUBJECT_KEYWORD=电子账单）—— 用全新目录，避免上面保存的空值抢占
+    const envDir = makeDir();
+    const oldKw = process.env.IMAP_SUBJECT_KEYWORD;
+    process.env.IMAP_SUBJECT_KEYWORD = '电子账单';
+    try {
+      const envCfg = mailimport.loadConfig(envDir);
+      check('环境变量可预置主题关键词', envCfg.subjectKeyword === '电子账单', envCfg.subjectKeyword);
+    } finally {
+      if (oldKw === undefined) delete process.env.IMAP_SUBJECT_KEYWORD; else process.env.IMAP_SUBJECT_KEYWORD = oldKw;
+      fs.rmSync(envDir, { recursive: true, force: true });
+    }
+  }
+
+  console.log('');
+  console.log('=== 10. 搜索范围 sinceDays（0=不限天数）===');
+  {
+    const dir = makeDir();
+    setup(dir);
+    const def = mailimport.loadConfig(dir);
+    check('默认最近 30 天', def.sinceDays === 30, def.sinceDays);
+
+    await routes.handle('PUT', '/api/mails/config', new URL('http://x/api/mails/config'), {
+      user: '12345678@qq.com', pass: 'abcdefghijklmnop', enabled: true, sinceDays: 0,
+    });
+    const zero = mailimport.loadConfig(dir);
+    check('PUT 0 后配置生效（不限天数）', zero.sinceDays === 0, zero.sinceDays);
+    const get = await routes.handle('GET', '/api/mails/config', new URL('http://x/api/mails/config'), {});
+    check('GET 回传 0 而非回退 30', get.body.sinceDays === 0, get.body.sinceDays);
+
+    // 越界值钳制回 30
+    await routes.handle('PUT', '/api/mails/config', new URL('http://x/api/mails/config'), { sinceDays: 999 });
+    check('超上限钳制为 30', mailimport.loadConfig(dir).sinceDays === 30, mailimport.loadConfig(dir).sinceDays);
+    await routes.handle('PUT', '/api/mails/config', new URL('http://x/api/mails/config'), { sinceDays: -1 });
+    check('负数钳制为 30', mailimport.loadConfig(dir).sinceDays === 30, mailimport.loadConfig(dir).sinceDays);
+    fs.rmSync(dir, { recursive: true, force: true });
+
+    // 环境变量预置 0（全新目录，避免上面保存值抢占）
+    const envDir = makeDir();
+    const old = process.env.IMAP_SINCE_DAYS;
+    process.env.IMAP_SINCE_DAYS = '0';
+    try {
+      const envCfg = mailimport.loadConfig(envDir);
+      check('环境变量可预置 0（不限天数）', envCfg.sinceDays === 0, envCfg.sinceDays);
+    } finally {
+      if (old === undefined) delete process.env.IMAP_SINCE_DAYS; else process.env.IMAP_SINCE_DAYS = old;
+      fs.rmSync(envDir, { recursive: true, force: true });
+    }
+  }
+
+  console.log('');
   console.log('========================================');
   console.log('结果: 通过 ' + passed + ' / 失败 ' + failed);
   process.exit(failed ? 1 : 0);

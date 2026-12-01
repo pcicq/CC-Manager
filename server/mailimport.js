@@ -64,6 +64,7 @@ function saveSavedConfig(dataDir, cfg) {
  * IMAP_HOST      默认 imap.qq.com
  * IMAP_PORT      默认 993
  * IMAP_ENABLED   设 '1' 开启定时拉取（默认关，避免未配置时反复报错）
+ * IMAP_SUBJECT_KEYWORD  主题包含关键词（默认 电子账单；清空则不过滤）
  */
 function loadConfig(dataDir) {
   const saved = dataDir ? loadSavedConfig(dataDir) : {};
@@ -81,11 +82,22 @@ function loadConfig(dataDir) {
   const enabledRaw = saved.enabled !== undefined ? saved.enabled : process.env.IMAP_ENABLED;
   // 搜索范围：默认最近 30 天（含已读）。账单邮件常已被用户读过变成「已读」，
   // 只搜未读会永远抓不到 —— 这是实际使用中踩到的坑。
+  // 0 = 不限天数（扫全部邮件）：QQ 邮箱 IMAP「收取全部邮件」设置生效后，历史账单才可见。
   const sinceRaw = saved.sinceDays !== undefined ? saved.sinceDays : process.env.IMAP_SINCE_DAYS;
-  const sinceDays = sinceRaw === undefined || sinceRaw === '' ? 30 : Math.max(1, Math.min(365, Number(sinceRaw) || 30));
+  const sinceNum = sinceRaw === undefined || sinceRaw === '' ? 30 : Number(sinceRaw);
+  const sinceDays = Number.isFinite(sinceNum) ? Math.max(0, Math.min(365, Math.trunc(sinceNum))) : 30;
   const unreadOnly = saved.unreadOnly === true || saved.unreadOnly === '1';
+  // 账单邮件常被用户归到自定义文件夹（如 QQ 邮箱「信用卡」），默认 INBOX，可配置
+  const mailbox = String(saved.mailbox || process.env.IMAP_MAILBOX || 'INBOX').trim() || 'INBOX';
+  // 主题过滤条件：唯一条件就是主题包含「电子账单」（用户明确要求）。
+  // 服务端 SEARCH SUBJECT 先筛 + 客户端按解码后主题复核；用户显式清空可关闭过滤。
+  // 注意：「电子合并账单」这类变体不含连续「电子账单」四字，会被过滤掉——这是收敛后的预期行为。
+  const subjectKeywordRaw = saved.subjectKeyword !== undefined
+    ? saved.subjectKeyword : process.env.IMAP_SUBJECT_KEYWORD;
+  const subjectKeyword = String(subjectKeywordRaw === undefined || subjectKeywordRaw === null
+    ? '电子账单' : subjectKeywordRaw).trim();
   return {
-    user, pass, host, port, sinceDays, unreadOnly,
+    user, pass, host, port, sinceDays, unreadOnly, mailbox, subjectKeyword,
     enabled: enabledRaw === true || enabledRaw === '1' || enabledRaw === 1,
     configured: !!user && !!pass,
     source: envUser || envPass ? 'env' : (saved.user || saved.pass ? 'saved' : 'none'),
@@ -96,7 +108,9 @@ function loadConfig(dataDir) {
  * 判定宽松些：宁可多进来让解析器拒绝，也别漏掉账单（漏 = 用户数据缺失）。
  * 误判的代价只是「解析失败」并留下记录，不会写错数据；漏判的代价是账单丢失。
  */
-const BILL_SUBJECT_HINT = /账单|对账单|结单|月结|应还|待还|还款|消费清单|消费明细|交易明细|交易记录|本期账|本期消费|出账|信用卡|信用卡账单|月度账单|电子账单|账户账单|消费提醒/;
+// 唯一账单特征：主题含「电子账单」。其余同义词（账单/对账单/还款/营销标题）不再算账单，
+// 否则「招商银行信用卡-自动还款扣款通知」「营销邮件」会因泛化关键词混进来。
+const BILL_SUBJECT_HINT = /电子账单/;
 
 /* ---------- 状态存储 ---------- */
 
@@ -198,6 +212,16 @@ function applyParsed(store, parsed, matched, opts) {
   const o = opts || {};
   const actions = [];
   const myCardId = matched.card.id;
+  // 来源区分：邮箱同步 source='mail'；消费记录页上传账单文件 source='file'。
+  // 两者共用同一条入库链路，但溯源信息不同（邮件记 UID，文件记文件名）。
+  const source = o.source || 'mail';
+  const sourceFile = String(o.sourceFile || '');
+  const sourceLabel = source === 'file' ? '文件导入：' : '邮件导入：';
+  // 消费明细的闭环标签：银行 + 脱敏卡号 + 来源邮件 UID。
+  // 卡号只留后 4 位（不存完整卡号），既能对账又不增加泄露面。
+  const bankTag = String(parsed.bank || matched.card.bank || '').trim();
+  const cardTail = String(parsed.cardTail || matched.card.cardTail || matched.card.cardNo || '').slice(-4);
+  const mailUid = String(o.mailUid || '');
 
   // ① 账单
   const bills = store.readArray('bills');
@@ -213,7 +237,7 @@ function applyParsed(store, parsed, matched, opts) {
       dueDate: parsed.dueDate || '',
       paid: '未还',
       paidDate: '',
-      note: '邮件导入：' + (parsed.bank || '') + ' ' + (parsed.subject || '').slice(0, 40),
+      note: sourceLabel + (parsed.bank || '') + ' ' + (sourceFile || parsed.subject || '').slice(0, 40),
       createdAt: new Date().toISOString(),
     };
     if (!o.dryRun) {
@@ -224,21 +248,28 @@ function applyParsed(store, parsed, matched, opts) {
   }
 
   // ② 消费明细（幂等：按 日期+金额+摘要 判重）
-  const txns = (parsed.txns || []).filter((t) => !t.refund);
+  // 清洗后入库：去噪备注 + 推断渠道/分类 + 标记来源，供「消费记录」页统一呈现。
+  // 退款/还款不是消费，直接过滤，不进消费记录。
+  const txns = (parsed.txns || []).filter((t) => !t.refund).map((t) => mb.cleanMailTxn(t, bankTag));
   if (txns.length) {
     const cons = store.readArray('consumptions');
     let added = 0, skipped = 0;
     for (const t of txns) {
+      // 判重用完整摘要而非前缀：前缀匹配会把「星巴克咖啡」和「星巴克咖啡店」当成同一笔，
+      // 空摘要时 indexOf('') 恒为 0 更会误杀所有明细 —— 与「一条明细一条记录」冲突。
+      const noteKey = String(t.note || '').replace(/\s+/g, ' ').trim();
       const dup = cons.some((c) => c.myCardId === myCardId && c.date === t.date
         && Math.abs(Number(c.amount) - Number(t.amount)) < 0.005
-        && String(c.note || '').indexOf(t.desc.slice(0, 12)) >= 0);
+        && String(c.note || '').replace(/\s+/g, ' ').trim() === noteKey
+        && (!cardTail || String(c.cardTail || '') === cardTail));
       if (dup) { skipped++; continue; }
       if (!o.dryRun) {
         cons.push({
           id: U.uid(), myCardId: myCardId, date: t.date, type: 'amount',
           amount: Math.round(Number(t.amount) * 100) / 100,
-          channel: '其他', category: '其他',
-          note: String(t.desc || '').slice(0, 60),
+          channel: t.channel, category: t.category,
+          note: t.note, source,
+          bank: bankTag, cardTail, mailUid, sourceFile,
           createdAt: new Date().toISOString(),
         });
       }
@@ -286,16 +317,19 @@ async function syncBills(store, opts) {
     skipUids = Object.keys(state.processed || {});
   }
 
-  let mails, matched = 0;
+  let mails, matched = 0, filtered = [];
   try {
     const r = await imap.fetchUnseen({
       host: cfg.host, port: cfg.port, user: cfg.user, pass: cfg.pass,
       sinceDays: cfg.unreadOnly ? 0 : cfg.sinceDays,
       unreadOnly: cfg.unreadOnly,
+      mailbox: cfg.mailbox,
+      subjectKeyword: cfg.subjectKeyword,
       skipUids: skipUids,
     });
     mails = r.mails || [];
     matched = r.matched || mails.length;
+    filtered = r.filtered || [];
   } catch (e) {
     out.error = '邮箱连接失败：' + (e && e.message ? e.message : e);
     return out;
@@ -304,12 +338,34 @@ async function syncBills(store, opts) {
   // scanned = 服务器上匹配的邮件总数（含此前已处理的）；
   // skipped 初始计入「此前已处理」的那些 —— 它们本次没拉取，但用户需要看到。
   out.scanned = matched;
-  out.alreadyProcessed = matched - mails.length;
+  out.alreadyProcessed = Math.max(0, matched - mails.length - filtered.length);
   out.skipped = out.alreadyProcessed;
   const myCards = store.readArray('mycards');
-  const limit = o.limit || 50;
+  // 不传 limit = 处理全部匹配邮件。旧版默认 50 会导致只同步前 50 封，
+  // 与「主题搜到 373 封」的预期严重不符；显式传正数时才截断。
+  const limitNum = Number(o.limit);
+  const limit = Number.isFinite(limitNum) && limitNum > 0 ? Math.trunc(limitNum) : 0;
 
-  for (const mail of mails.slice(0, limit)) {
+  // 被主题关键词过滤掉的邮件：计入跳过并列出标题。
+  // 用户需要知道「哪些邮件因为主题规则没被处理」——
+  // 真账单若因主题变体（如「电子合并账单」不含连续「电子账单」四字）被滤掉，
+  // 这是唯一的线索；静默丢弃会让用户以为「没有账单邮件」。
+  for (const f of filtered) {
+    out.skipped++;
+    // 记入 processed：这样「未识别清单」能列出它，用户改了主题关键词后
+    // 用「重新扫描未识别」就能把它捞回来（否则它会被 skipUids 永久跳过）。
+    state.processed[String(f.uid)] = {
+      at: new Date().toISOString(), result: 'not-bill',
+      subject: String(f.subject || '').slice(0, 120), from: String(f.from || '').slice(0, 120),
+      reason: '主题未包含「' + (cfg.subjectKeyword || '') + '」',
+    };
+    out.results.push({
+      uid: f.uid, subject: f.subject, from: f.from, status: 'not-bill',
+      reason: '主题未包含「' + (cfg.subjectKeyword || '') + '」，已被主题规则过滤',
+    });
+  }
+
+  for (const mail of (limit ? mails.slice(0, limit) : mails)) {
     const uidKey = String(mail.uid);
 
     // 已处理过 → 跳过（幂等主防线）
@@ -320,7 +376,7 @@ async function syncBills(store, opts) {
 
     // 不是账单邮件 → 标记已处理，避免每次都重复扫描
     const subject = String(mail.subject || '');
-    const looksBill = BILL_SUBJECT_HINT.test(subject) || BILL_SUBJECT_HINT.test(String(mail.text || '').slice(0, 500));
+    const looksBill = BILL_SUBJECT_HINT.test(subject);
     if (!looksBill) {
       // 记下主题与发件人：否则用户只看到「跳过 N 封」，无从判断漏的是哪封账单
       state.processed[uidKey] = {
@@ -333,8 +389,21 @@ async function syncBills(store, opts) {
       continue;
     }
 
-    // 解析
-    const parsed = mb.parseBillMail(mail);
+    // 解析：正文优先；正文没账单要素时回退 PDF 附件。
+    // 中行等银行的邮件正文只有一句「请查收」，账单全在 PDF 里 —— 漏掉附件等于漏掉整张账单。
+    let parsed = mb.parseBillMail(mail);
+    if (!parsed.ok && Array.isArray(mail.attachments)) {
+      for (const att of mail.attachments) {
+        if (!att || !att.buf) continue;
+        const isPdf = att.contentType === 'application/pdf' || /\.pdf$/i.test(att.filename || '');
+        if (!isPdf) continue;
+        const pdfParsed = mb.parseBillPdf(att.buf, { mail });
+        if (pdfParsed.ok) {
+          parsed = Object.assign(pdfParsed, { subject: subject, attachment: att.filename });
+          break;
+        }
+      }
+    }
     if (!parsed.ok) {
       state.processed[uidKey] = { at: new Date().toISOString(), result: 'parse-failed', reason: parsed.reason };
       out.failed++;
@@ -353,15 +422,17 @@ async function syncBills(store, opts) {
 
     // 入库
     try {
-      const actions = applyParsed(store, parsed, matched, { dryRun: !!o.dryRun });
+      const actions = applyParsed(store, parsed, matched, { dryRun: !!o.dryRun, mailUid: mail.uid });
       state.processed[uidKey] = {
         at: new Date().toISOString(), result: 'ok', month: parsed.month,
         amount: parsed.amount, myCardId: matched.card.id, subject,
+        source: parsed.source || 'text', attachment: parsed.attachment || '',
       };
       out.imported++;
       out.results.push({
         uid: mail.uid, subject, status: 'ok', card: matched.card.name || matched.card.bank,
-        matchReason: matched.reason, actions,
+        matchReason: matched.reason, source: parsed.source || 'text',
+        attachment: parsed.attachment || '', actions,
       });
     } catch (e) {
       state.processed[uidKey] = { at: new Date().toISOString(), result: 'write-failed', reason: e && e.message };

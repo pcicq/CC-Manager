@@ -52,6 +52,10 @@ function startServer(opts) {
     // 记录收到的命令序列，测试里用于断言调用顺序
     commands: [],
     loginShouldFail: !!o.loginShouldFail,
+    // 模拟旧服务器：不支持 SUBJECT 搜索（返回 BAD）
+    subjectSearchShouldFail: !!o.subjectSearchShouldFail,
+    // 模拟中文编码不匹配：SUBJECT 搜索静默返回 0 封（不报错）
+    subjectSearchReturnsEmpty: !!o.subjectSearchReturnsEmpty,
   };
 
   const onConn = (sock) => {
@@ -66,7 +70,9 @@ function startServer(opts) {
       for (;;) {
         const i = buf.indexOf('\r\n');
         if (i < 0) return;
-        const line = buf.slice(0, i).toString('latin1');
+        // 命令主体是 ASCII，但 SUBJECT 搜索条件可含 UTF-8 中文关键词（CHARSET UTF-8）。
+        // 按 latin1 读会把中文拆成 mojibake，导致服务端 SUBJECT 过滤失效。
+        const line = buf.slice(0, i).toString('utf8');
         buf = buf.slice(i + 2);
         handle(line);
       }
@@ -105,9 +111,39 @@ function startServer(opts) {
         return;
       }
       if (cmd === 'SEARCH') {
-        // 支持 UNSEEN / SINCE <date> / ALL 的组合，按测试需要过滤
+        // 支持 SUBJECT "<kw>" / UNSEEN / SINCE <date> / ALL 的组合，按测试需要过滤
+        const hasSubject = /\bSUBJECT\b/i.test(arg);
+        if (hasSubject && state.subjectSearchShouldFail) {
+          // 模拟不支持 CHARSET UTF-8 / SUBJECT 的旧服务器
+          write(tag + ' BAD Unknown search criterion: SUBJECT\r\n');
+          return;
+        }
         let uids = state.inbox.map((m2) => m2.uid);
         const q = arg.toUpperCase();
+        if (hasSubject && state.subjectSearchReturnsEmpty) {
+          // 模拟中文主题搜索因编码不匹配「静默返回 0 封」
+          write('* SEARCH\r\n');
+          write(tag + ' OK SEARCH completed\r\n');
+          return;
+        }
+        if (hasSubject) {
+          const sm = /SUBJECT\s+"((?:[^"\\]|\\.)*)"/i.exec(arg);
+          if (sm) {
+            const kw = sm[1].replace(/\\(["\\])/g, '$1');
+            uids = uids.filter((u) => {
+              const mail = state.inbox.find((x) => x.uid === u);
+              if (!mail) return false;
+              let subj = mail.subject;
+              if (subj === undefined) {
+                // 测试邮件多为 UTF-8 明文主题：直接从 raw 头部取
+                const s = Buffer.isBuffer(mail.raw) ? mail.raw.toString('utf8') : String(mail.raw || '');
+                const hm = /^Subject:\s*(.*)$/im.exec(s.split(/\r?\n\r?\n/)[0] || s);
+                subj = hm ? hm[1] : '';
+              }
+              return String(subj || '').indexOf(kw) >= 0;
+            });
+          }
+        }
         if (q.indexOf('SINCE') >= 0) {
           // IMAP 日期格式是 '1-Nov-2026'（首字母大写、其余小写），用 [A-Za-z] 才匹配得到
           const m = /SINCE\s+(\d{1,2})-([A-Za-z]{3})-(\d{4})/.exec(arg);

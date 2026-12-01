@@ -164,6 +164,10 @@ const state = {
   voucherBrands: [],
   knowledge: [],
   assetStats: null,
+  // 消费记录页筛选
+  consumptionScope: 'all',
+  consumptionSource: 'all',
+  consumptionCard: '',
   // 卡/票页筛选
   voucherTypeFilter: 'all',
   knowledgeCatFilter: 'all',
@@ -292,6 +296,7 @@ async function toggleTheme() {
 function render() {
   const app = $('#app');
   if (state.page === 'mycards') app.innerHTML = renderMyCards();
+  else if (state.page === 'consumptions') app.innerHTML = renderConsumptions();
   else if (state.page === 'vouchers') app.innerHTML = renderVouchers();
   else if (state.page === 'memberships') app.innerHTML = renderMemberships();
   else if (state.page === 'knowledge') app.innerHTML = renderKnowledge();
@@ -334,7 +339,6 @@ function renderMyCards() {
     '<button class="btn" id="btn-backup-export">备份</button>' +
     '<button class="btn" id="btn-backup-import">恢复</button>' +
     '<button class="btn" id="btn-cloud-sync">云同步' + (SYNC.on ? '<span id="sync-dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:' + (SYNC._status === 'err' ? '#c0392b' : '#27ae60') + ';margin-left:5px;vertical-align:middle"></span>' : '') + '</button>' +
-    '<button class="btn" id="btn-mail-sync">邮箱账单同步</button>' +
     '<select id="filter-select" class="filter-select">' +
     option('all', '全部卡片', true) + option('repay', '本月需还款', true) + option('fee', '年费临近(30天)', true) +
     option('met', '年费已达标', true) + option('unpaid', '有未还账单', true) + option('benefit', '有剩余权益', true) +
@@ -569,8 +573,24 @@ function bindPageEvents() {
   if (myImportBtn) myImportBtn.addEventListener('click', openMyCardsImportModal);
   const bgBtn = $('#btn-billgroups', app);
   if (bgBtn) bgBtn.addEventListener('click', openBillGroupsModal);
-  const mailSyncBtn = $('#btn-mail-sync', app);
-  if (mailSyncBtn) mailSyncBtn.addEventListener('click', openMailSyncModal);
+
+  // 消费记录页：筛选条件变化时重新拉取
+  if (state.page === 'consumptions') {
+    // 邮箱同步与账单文件导入都归到消费记录页，和「来源」筛选放在一起
+    const mailSyncBtn = $('#btn-cons-mail-sync', app);
+    if (mailSyncBtn) mailSyncBtn.addEventListener('click', openMailSyncModal);
+    const fileImportBtn = $('#btn-cons-import', app);
+    if (fileImportBtn) fileImportBtn.addEventListener('click', openBillFileImportModal);
+    const scopeSel = $('#cons-scope', app);
+    if (scopeSel) scopeSel.addEventListener('change', (e) => { state.consumptionScope = e.target.value; loadConsumptions(); });
+    const sourceSel = $('#cons-source', app);
+    if (sourceSel) sourceSel.addEventListener('change', (e) => { state.consumptionSource = e.target.value; loadConsumptions(); });
+    const cardSel = $('#cons-card', app);
+    if (cardSel) cardSel.addEventListener('change', (e) => { state.consumptionCard = e.target.value; loadConsumptions(); });
+    const refreshBtn = $('#btn-cons-refresh', app);
+    if (refreshBtn) refreshBtn.addEventListener('click', () => loadConsumptions());
+    loadConsumptions();
+  }
 
   const filterSel = $('#filter-select', app);
   if (filterSel) filterSel.addEventListener('change', (e) => { state.filter = e.target.value; render(); });
@@ -1328,7 +1348,7 @@ function unrecognizedHtml(st) {
 // 邮箱配置在前端填写（授权码存 data/imapConfig.json）；也可用环境变量预置（此时前端只读）。
 async function openMailSyncModal() {
   let st = { configured: false, enabled: false, user: '', processedCount: 0, recent: [] };
-  let cfg = { user: '', pass: '', host: 'imap.qq.com', port: 993, enabled: false, envLocked: false };
+  let cfg = { user: '', pass: '', host: 'imap.qq.com', port: 993, enabled: false, mailbox: 'INBOX', subjectKeyword: '电子账单', envLocked: false };
   try {
     st = await api('/api/mails/status');
     cfg = await api('/api/mails/config');
@@ -1351,6 +1371,10 @@ async function openMailSyncModal() {
       '<div class="field" style="width:90px;margin-bottom:0"><label>端口</label>' +
       '<input id="mail-port-input" type="number" value="' + esc(cfg.port || 993) + '" style="width:100%"></div>' +
       '</div>' +
+      '<div class="field" style="margin-bottom:8px"><label>邮箱文件夹（账单所在文件夹，默认 INBOX）</label>' +
+      '<input id="mail-mailbox-input" type="text" value="' + esc(cfg.mailbox || 'INBOX') + '" style="width:100%"></div>' +
+      '<div class="field" style="margin-bottom:8px"><label>主题包含关键词（默认「电子账单」；留空 = 不过滤）</label>' +
+      '<input id="mail-subject-input" type="text" placeholder="电子账单" value="' + esc(cfg.subjectKeyword || '') + '" style="width:100%"></div>' +
       '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:8px;cursor:pointer">' +
       '<input id="mail-enabled-input" type="checkbox"' + (cfg.enabled ? ' checked' : '') + '>' +
       '每 30 分钟自动拉取账单邮件</label>' +
@@ -1358,12 +1382,13 @@ async function openMailSyncModal() {
       '<div style="display:flex;gap:8px;margin-bottom:6px;align-items:center">' +
       '<label style="display:flex;align-items:center;gap:5px;font-size:12px;white-space:nowrap;cursor:pointer">' +
       '<input id="mail-unreadonly-input" type="checkbox"' + (cfg.unreadOnly ? ' checked' : '') + '>只看未读</label>' +
-      '<div class="field" style="flex:1;margin-bottom:0"><label>最近天数（含已读）</label>' +
-      '<input id="mail-since-input" type="number" min="1" max="365" value="' + esc(cfg.sinceDays || 30) + '" style="width:100%"></div>' +
+      '<div class="field" style="flex:1;margin-bottom:0"><label>最近天数（0=全部）</label>' +
+      '<input id="mail-since-input" type="number" min="0" max="365" value="' + esc(cfg.sinceDays === 0 ? 0 : (cfg.sinceDays || 30)) + '" style="width:100%"></div>' +
       '</div>' +
       '<div style="font-size:11px;color:var(--text-3);margin-bottom:10px;line-height:1.6">' +
       '账单邮件常已被你在网页端读过变成「已读」，默认按最近天数搜全部邮件（含已读）。' +
-      '勾选「只看未读」则仅抓未读。</div>' +
+      '填 0 = 不限天数（扫全部邮件，需先在 QQ 邮箱把 IMAP「收取选项」设为「全部」）。' +
+      '勾选「只看未读」则仅抓未读；「主题包含关键词」会在服务端先筛一遍，再按解码后主题复核一次。</div>' +
       '<div style="font-size:11px;color:var(--text-3);margin-bottom:10px;line-height:1.6">' +
       '授权码获取：登录 mail.qq.com → 设置 → 账号与安全 → 开启 IMAP/SMTP 服务 → 生成 16 位授权码。' +
       '授权码以明文存于 data/ 目录（与推送凭证一致），<b>备份 data/ 时会带上它</b>。</div>' +
@@ -1401,6 +1426,8 @@ async function openMailSyncModal() {
         enabled: $('#mail-enabled-input').checked,
         sinceDays: Number($('#mail-since-input').value),
         unreadOnly: $('#mail-unreadonly-input').checked,
+        mailbox: $('#mail-mailbox-input') ? $('#mail-mailbox-input').value.trim() || 'INBOX' : 'INBOX',
+        subjectKeyword: $('#mail-subject-input') ? $('#mail-subject-input').value.trim() : '',
       };
       await api('/api/mails/config', { method: 'PUT', body: body });
       toast('邮箱配置已保存');
@@ -1440,7 +1467,8 @@ async function openMailSyncModal() {
       (r.results || []).slice(0, 20).forEach((x) => {
         let detail = '';
         if (x.status === 'ok') {
-          detail = '已导入 → ' + esc(x.card || '') + '（' + esc(x.matchReason || '') + '）';
+          detail = '已导入 → ' + esc(x.card || '') + '（' + esc(x.matchReason || '') + '）' +
+            (x.source === 'pdf' ? '【PDF 附件】' : '');
           (x.actions || []).forEach((a) => {
             if (a.type === 'bill') {
               detail += a.status === 'created'
@@ -1473,6 +1501,87 @@ async function openMailSyncModal() {
   $('#btn-mail-now').addEventListener('click', () => run(false));
   const retryBtn = $('#btn-mail-retry');
   if (retryBtn) retryBtn.addEventListener('click', () => run(false, true));
+}
+
+// ---------- 弹窗：账单文件导入 ----------
+// 消费记录页上传本地账单文件，选银行后复用邮件解析与入库链路。
+// 支持 PDF / EML / HTML / TXT；先预演确认匹配持卡与明细条数，再真正写入。
+async function openBillFileImportModal() {
+  const banks = (state.meta && state.meta.billImportBanks) ||
+    ['中国银行', '招商银行', '广发银行', '浦发银行', '中信银行'];
+  const bankOpts = banks.map((b) => '<option value="' + esc(b) + '">' + esc(b) + '</option>').join('');
+  openModal('导入账单文件',
+    '<div style="font-size:12px;color:var(--text-2);margin-bottom:12px;line-height:1.7">' +
+    '选择银行后上传账单文件，解析出的每笔明细会成为一条消费记录，并打上银行标签与脱敏卡号。' +
+    '<b>重复导入不会重复入库</b>（按日期+金额+摘要+卡尾判重）。支持 PDF / EML / HTML / TXT，单个文件不超过 12MB。</div>' +
+    '<div class="field" style="margin-bottom:10px"><label>银行</label>' +
+    '<select id="bill-import-bank" class="filter-select" style="width:100%">' + bankOpts + '</select></div>' +
+    '<div class="field" style="margin-bottom:10px"><label>账单文件</label>' +
+    '<input id="bill-import-file" type="file" accept=".pdf,.eml,.html,.htm,.txt" style="width:100%"></div>' +
+    '<div id="bill-import-result" style="font-size:12px;color:var(--text-2);min-height:20px;line-height:1.8"></div>',
+    '<button class="btn" data-close>关闭</button>' +
+    '<button class="btn" id="btn-bill-preview">预演（不写库）</button>' +
+    '<button class="btn primary" id="btn-bill-submit">导入</button>');
+
+  const resultBox = $('#bill-import-result');
+  // 项目零 npm 依赖：用浏览器 FileReader 读成 data URL，取 base64 部分传给后端
+  const readFile = async () => {
+    const input = $('#bill-import-file');
+    const file = input && input.files && input.files[0];
+    if (!file) throw new Error('请先选择账单文件');
+    if (file.size > 12 * 1024 * 1024) throw new Error('文件过大（上限 12MB）');
+    const dataUrl = await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ''));
+      fr.onerror = () => reject(new Error('文件读取失败'));
+      fr.readAsDataURL(file);
+    });
+    const comma = dataUrl.indexOf(',');
+    if (comma < 0) throw new Error('文件读取结果异常');
+    return {
+      bank: $('#bill-import-bank').value,
+      fileName: file.name,
+      base64: dataUrl.slice(comma + 1),
+    };
+  };
+
+  const run = async (dryRun) => {
+    const btn = dryRun ? $('#btn-bill-preview') : $('#btn-bill-submit');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    resultBox.innerHTML = '<span style="color:var(--text-2)">正在解析账单…</span>';
+    try {
+      const payload = await readFile();
+      const r = await api('/api/bills/import', {
+        method: 'POST', body: Object.assign({ dryRun: !!dryRun }, payload),
+      });
+      const p = r.parsed || {};
+      const consAction = (r.actions || []).find((a) => a.type === 'consumptions');
+      resultBox.innerHTML =
+        '<b>' + (dryRun ? '预演完成（未写库）' : '导入完成') + '</b><br>' +
+        '银行：' + esc(r.bank) + '　账单月份：' + esc(p.month || '—') + '<br>' +
+        '账单金额：' + fmtMoney(p.amount || 0) + '　到期还款日：' + esc(p.dueDate || '—') + '<br>' +
+        '匹配持卡：' + esc(r.matched ? r.matched.name : '—') + '（' + esc(r.matched ? r.matched.reason : '—') + '）<br>' +
+        '识别明细 ' + fmtInt(p.txnCount || 0) + ' 条，' +
+        (consAction
+          ? (consAction.status === 'created'
+            ? '新增消费记录 ' + fmtInt(consAction.added) + ' 条，跳过重复 ' + fmtInt(consAction.skipped) + ' 条'
+            : '无新增（全部重复）')
+          : '无明细') +
+        '<br><span style="color:var(--text-3)">来源文件：' + esc(r.fileName || '') + '</span>';
+      if (!dryRun) {
+        toast('账单文件已导入');
+        await loadConsumptions();
+        await loadAll();
+      }
+    } catch (e) {
+      resultBox.innerHTML = '<span style="color:#c0392b">导入失败：' + esc(e.message || e) + '</span>';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  $('#btn-bill-preview').addEventListener('click', () => run(true));
+  $('#btn-bill-submit').addEventListener('click', () => run(false));
 }
 
 // ---------- 弹窗：合并账单组管理 ----------
@@ -2641,6 +2750,108 @@ function openImportModal() {
 
 function field(label, inputHtml) {
   return '<div class="field"><label>' + label + '</label>' + inputHtml + '</div>';
+}
+
+/* ============================================================
+ * 消费记录页（全局）：跨全部持卡展示消费明细，含邮箱同步来源。
+ * 数据源 /api/consumptions 服务端已按 scope/source/card 过滤并附带持卡名。
+ * 页面惰性加载：render() 只出骨架，bindPageEvents() 触发 loadConsumptions()。
+ * ============================================================ */
+function renderConsumptions() {
+  const cards = state.myCards || [];
+  const cardOpts = '<option value="">全部持卡</option>' + cards.map((m) =>
+    option2(m.id, (m.alias || m.name || m.bank || m.id), state.consumptionCard)).join('');
+  return '<div class="page-desc">全部消费明细：每笔账单明细独立成条，附银行标签、脱敏卡号（后 4 位）与来源邮件 UID，按日期倒序</div>' +
+    '<div id="consumption-stats" class="stats"></div>' +
+    '<div class="toolbar">' +
+    '<select id="cons-scope" class="filter-select">' +
+    option2('all', '全部时间', state.consumptionScope) +
+    option2('month', '本月', state.consumptionScope) +
+    option2('year', '本年', state.consumptionScope) +
+    '</select>' +
+    '<select id="cons-source" class="filter-select">' +
+    option2('all', '全部来源', state.consumptionSource) +
+    option2('mail', '邮箱同步', state.consumptionSource) +
+    option2('file', '文件导入', state.consumptionSource) +
+    option2('manual', '手动记录', state.consumptionSource) +
+    '</select>' +
+    '<select id="cons-card" class="filter-select">' + cardOpts + '</select>' +
+    '<button class="btn" id="btn-cons-mail-sync">邮箱账单同步</button>' +
+    '<button class="btn primary" id="btn-cons-import">导入账单文件</button>' +
+    '<button class="btn" id="btn-cons-refresh">刷新</button>' +
+    '</div>' +
+    '<div id="consumption-list"><div class="empty-tip">加载中…</div></div>';
+}
+
+async function loadConsumptions() {
+  const box = $('#consumption-list');
+  if (!box) return;
+  const qs = new URLSearchParams({
+    scope: state.consumptionScope,
+    source: state.consumptionSource,
+    myCardId: state.consumptionCard,
+  });
+  try {
+    const data = await api('/api/consumptions?' + qs.toString());
+    state.consumptionData = data;
+    const stats = $('#consumption-stats');
+    if (stats) {
+      const mailCount = (data.records || []).filter((r) => r.source === 'mail').length;
+      stats.innerHTML =
+        statCard('消费笔数', fmtInt(data.count) + ' 笔', '当前筛选范围', false) +
+        statCard('消费合计', fmtMoney(data.total), '当前筛选范围', false) +
+        statCard('邮箱同步', fmtInt(mailCount) + ' 笔', '来自账单邮件清洗', false);
+    }
+    const recs = data.records || [];
+    if (!recs.length) {
+      box.innerHTML = emptyBox('当前筛选条件下没有消费记录');
+      return;
+    }
+    box.innerHTML = '<table class="record-table"><thead><tr>' +
+      '<th>日期</th><th>银行</th><th>卡号</th><th>持卡</th><th>渠道</th><th>分类</th><th>备注</th><th>来源</th>' +
+      '<th style="text-align:right">金额</th><th></th></tr></thead><tbody>' +
+      recs.map((r) => {
+        const mail = r.source === 'mail';
+        const bankLabel = r.bank
+          ? '<span class="badge badge-purple">' + esc(r.bank) + '</span>'
+          : '<span style="color:var(--text-3)">—</span>';
+        const cardLabel = r.cardTail
+          ? '<span title="脱敏卡号，仅保留后 4 位">**** ' + esc(r.cardTail) + '</span>'
+          : '<span style="color:var(--text-3)">—</span>';
+        const fileImport = r.source === 'file';
+        const sourceLabel = mail
+          ? '<span class="badge badge-blue"' + (r.mailUid ? ' title="来源邮件 UID ' + esc(r.mailUid) + '"' : '') + '>邮箱同步</span>'
+          : fileImport
+            ? '<span class="badge badge-purple"' + (r.sourceFile ? ' title="来源文件 ' + esc(r.sourceFile) + '"' : '') + '>文件导入</span>'
+            : '<span class="badge badge-default">手动</span>';
+        return '<tr>' +
+          '<td>' + esc(r.date) + '</td>' +
+          '<td>' + bankLabel + '</td>' +
+          '<td>' + cardLabel + '</td>' +
+          '<td>' + esc(r.cardName || '（已删除持卡）') + '</td>' +
+          '<td>' + esc(r.channel || '其他') + '</td>' +
+          '<td>' + esc(r.category || '其他') + '</td>' +
+          '<td>' + esc(r.note || '') + '</td>' +
+          '<td>' + sourceLabel + '</td>' +
+          '<td class="amount">' + fmtMoney(r.amount) + '</td>' +
+          '<td class="row-del"><button class="link-btn danger" data-cons-del="' + esc(r.id) + '" data-cons-card="' + esc(r.myCardId) + '" title="删除这条记录">删</button></td>' +
+          '</tr>';
+      }).join('') + '</tbody></table>';
+    // 全局页删除：复用按卡删除接口，成功后重新加载
+    $$('[data-cons-del]', box).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!(await confirmDialog('确定删除这条消费记录？删除后统计与刷免进度将同步减少。'))) return;
+        try {
+          await api('/api/mycards/' + encodeURIComponent(btn.dataset.consCard) + '/consumptions/' + encodeURIComponent(btn.dataset.consDel), { method: 'DELETE' });
+          toast('已删除');
+          await loadConsumptions();
+          await loadAll();
+        } catch (e) { toast(e.message, 'error'); }
+      });
+    });
+  } catch (e) {
+    box.innerHTML = '<div class="empty-tip">加载失败：' + esc(e.message || e) + '</div>';
+  }
 }
 
 /* ============================================================

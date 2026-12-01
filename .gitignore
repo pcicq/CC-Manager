@@ -2,6 +2,13 @@
 data/*.json
 data/error.log
 data/*.tmp
+# SQLite 业务库及其备份/迁移残留 —— 真实持卡数据，绝不入库
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/*.db.bak-*
+data/*.db.migrated-*
 
 # 测试/基准产物
 .test-data/

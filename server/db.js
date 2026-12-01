@@ -2,63 +2,97 @@
 
 const fs = require('fs');
 const path = require('path');
+const { DatabaseSync } = require('node:sqlite');
 
 /**
- * JSON 文件存储：内存缓存 + 临时文件原子写入，容器内配合 /app/data 卷持久化。
+ * SQLite 存储：内存缓存 + 单表 KV（node:sqlite 内置，零 npm 依赖）。
  *
- * 两个安全约束（第七轮复盘 R7-1 / R7-2）：
- *  1. 读到「合法 JSON 但不是数组」的数据集（例如被外部工具写成了 `{}`）时，
- *     绝不能把这种值交给业务层——`.map()` / `.push()` 会直接抛 TypeError，
- *     轻则接口 500、重则整个进程启动失败。readArray() 会归一为空数组。
- *  2. 文件内容损坏（JSON 语法错误）时**不再静默回退**：静默回退等于把用户全部
- *     数据当成空的，之后任意一次写入都会用空数据覆盖原文件、永久丢失。
- *     现在把坏文件改名隔离（`.bad-<时间戳>`）并告警，用户仍可手工抢救。
+ * 为什么仍用 KV 表而不是把每个数据集拆成关系表：
+ *  业务层全部通过 Store.readArray/write 做「整块读 → 改 → 整块写」，
+ *  改成关系表要重写上百处调用点，风险远大于收益。SQLite 的原子事务
+ *  替代了原来的「写 .tmp 再 rename」，且单行更新比整文件重写更稳。
+ *
+ * 两个安全约束（沿袭第七轮复盘 R7-1 / R7-2）：
+ *  1. 读到「合法 JSON 但不是数组」的数据集时，绝不交给业务层，readArray 归一为空数组；
+ *  2. 语法损坏的数据不静默回退（那会让后续写入用空数据永久覆盖），
+ *     而是移入 kv_bad 隔离表并告警，原值仍可手工抢救。
+ *
+ * 从旧版 JSON 文件迁移：首次打开目录时把 data/*.json 导入 kv 表，
+ * 原文件改名为 *.migrated-<时间戳> 保留，不直接删除。
  */
-/* 缩进落盘是可选项：实测缩进 2 空格让数据文件体积膨胀 23.4%
- * （cards.json 43,334 B → 33,195 B），而每次业务写入都要全量重新序列化，
- * 浪费的不只是磁盘，还有每次写入的 CPU 与 IO。默认改紧凑格式；
- * 排查数据问题时可用 PRETTY_JSON=1 启动，临时恢复人类可读的缩进。 */
 const PRETTY_JSON = process.env.PRETTY_JSON === '1';
+const DB_FILE = 'cc-manager.db';
+// 这两个文件由 mailimport.js 直接 fs 读写（不走 Store），迁移时不能改名，
+// 否则邮箱配置丢失、已处理 UID 清空会导致重复导入。
+const SKIP_MIGRATION = new Set(['imapConfig', 'mailState']);
 
 class Store {
   constructor(dir) {
     this.dir = dir;
     this.cache = new Map();
-    this.warnings = [];      // 启动期数据异常告警（由 index.js 打印）
+    this.warnings = [];
     this._quarantined = new Set();
+    fs.mkdirSync(dir, { recursive: true });
+    this.db = new DatabaseSync(path.join(dir, DB_FILE));
+    this.db.exec('CREATE TABLE IF NOT EXISTS kv (name TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    this.db.exec('CREATE TABLE IF NOT EXISTS kv_bad (name TEXT, value TEXT, reason TEXT, at TEXT)');
+    this._sel = this.db.prepare('SELECT value FROM kv WHERE name = ?');
+    this._up = this.db.prepare('INSERT INTO kv(name, value) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value');
+    this._del = this.db.prepare('DELETE FROM kv WHERE name = ?');
+    this._bad = this.db.prepare('INSERT INTO kv_bad(name, value, reason, at) VALUES(?, ?, ?, ?)');
+    this._migrateFromJson();
   }
 
-  _file(name) { return path.join(this.dir, name + '.json'); }
+  /* 一次性迁移旧版 data/*.json：导入成功后原文件改名备份，不删除 */
+  _migrateFromJson() {
+    let files = [];
+    try { files = fs.readdirSync(this.dir); } catch (e) { return; }
+    for (const f of files) {
+      if (!f.endsWith('.json') || f.indexOf('.bad-') >= 0 || f.indexOf('.migrated-') >= 0) continue;
+      const name = f.slice(0, -5);
+      if (SKIP_MIGRATION.has(name)) continue;
+      if (this._sel.get(name)) continue; // SQLite 已有该数据集，跳过
+      const src = path.join(this.dir, f);
+      try {
+        const raw = fs.readFileSync(src, 'utf8');
+        JSON.parse(raw); // 先验证语法，坏文件不进 kv
+        this._up.run(name, raw);
+        const bak = src + '.migrated-' + Date.now();
+        try { fs.renameSync(src, bak); } catch (e) { /* 改名失败不阻断启动 */ }
+        this.warnings.push(name + '.json 已迁入 SQLite，原文件备份为 ' + path.basename(bak));
+      } catch (e) {
+        // 语法损坏的旧文件：留原地并隔离告警，由后续 read 走 kv_bad 路径
+        this.warnings.push(name + '.json 语法损坏，未迁移，请手工处理');
+        console.error('[CC-Manager] ' + this.warnings[this.warnings.length - 1]);
+      }
+    }
+  }
 
-  /** 把无法安全使用的数据文件改名隔离，避免后续写入覆盖原内容 */
+  /** 把不可安全使用的数据移入隔离表，避免后续写入用空值覆盖 */
   _quarantine(name, reason) {
     if (this._quarantined.has(name)) return '';
     this._quarantined.add(name);
-    const src = this._file(name);
-    const dst = src + '.bad-' + Date.now();
-    let moved = false;
-    try {
-      if (fs.existsSync(src)) { fs.renameSync(src, dst); moved = true; }
-    } catch (e) { /* 改名失败：至少不阻断启动 */ }
-    const msg = name + '.json ' + reason + (moved ? '，已隔离为 ' + path.basename(dst) : '') + '，本次以空数据继续';
+    const row = this._sel.get(name);
+    if (row && typeof row.value === 'string') {
+      this._bad.run(name, row.value, reason, new Date().toISOString());
+    }
+    this._del.run(name);
+    const msg = name + ' ' + reason + '，已移入 kv_bad 隔离表，本次以默认数据继续';
     this.warnings.push(msg);
     console.error('[CC-Manager] ' + msg);
-    return moved ? dst : '';
+    return 'kv_bad:' + name;
   }
 
   read(name, fallback) {
     if (this.cache.has(name)) return this.cache.get(name);
     let data = fallback;
-    let raw = null;
-    try {
-      raw = fs.readFileSync(this._file(name), 'utf8');
-    } catch (e) { /* 文件不存在：首次启动的正常路径 */ }
-    if (raw !== null) {
+    const row = this._sel.get(name);
+    if (row && typeof row.value === 'string') {
       try {
-        data = JSON.parse(raw);
+        data = JSON.parse(row.value);
       } catch (e) {
         this._quarantine(name, '内容不是合法 JSON');
-        data = fallback; // 保持调用方给的默认值
+        data = fallback;
       }
     }
     this.cache.set(name, data);
@@ -67,7 +101,7 @@ class Store {
 
   /**
    * 读取「必须是数组」的数据集（cards / mycards / consumptions / benefits / bills / billGroups）。
-   * 类型不符时隔离原文件并回退空数组，保证调用方拿到的永远是数组。
+   * 类型不符时隔离原数据并回退空数组，保证调用方拿到的永远是数组。
    */
   readArray(name) {
     const cached = this.cache.get(name);
@@ -80,7 +114,7 @@ class Store {
     return [];
   }
 
-  /** 读取「必须是对象」的配置类数据；类型不符时回退默认值（不隔离文件，配置可重建） */
+  /** 读取「必须是对象」的配置类数据；类型不符时回退默认值（不隔离，配置可重建） */
   readObject(name, fallback) {
     const v = this.read(name, fallback);
     const isPlain = v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -90,33 +124,20 @@ class Store {
   }
 
   /**
-   * 原子写入：先写同目录临时文件，再 rename 覆盖。
-   *
-   * 注意：这里**刻意保持同步**。所有写路径都是「读缓存数组 → 改 → 回写」，
-   * 校验与写入之间没有任何 await 让出点，因此 Node 单线程下并发写请求不会丢更新
-   * （已实测：12 个并发 POST 全部落库）。若改成 await 异步写，两个并发请求会同时
-   * 写同一个 .tmp 文件互相踩踏，反而需要额外引入写队列/互斥锁才能保证正确性。
-   * 收益（解除事件循环阻塞）与代价（引入并发写复杂度）在当前个人工具规模下不成正比。
+   * 原子写入：单条 UPSERT 由 SQLite 事务保证原子性。
+   * 保持同步 API，与既有「读缓存数组 → 改 → 回写」调用方式一致；
+   * Node 单线程下校验与写入之间无 await 让出点，并发请求不会丢更新。
+   * 顺序约束：先落库成功、再更新内存缓存，与旧版一致。
    */
   write(name, data) {
-    // 顺序约束：先落盘成功、再更新内存缓存。若反过来，磁盘写失败（满/权限/卷故障）
-    // 时缓存已含新数据而磁盘仍是旧值——进程继续运行期间所有读返回从未持久化的数据，
-    // 且后续任一次成功写会把这份「未确认」状态整体落盘（用户已收到 500 却被静默持久化）。
-    // 单线程同步模型下两语句间无让出点，反转顺序无并发代价。
-    const file = this._file(name);
-    const tmp = file + '.tmp';
     const payload = JSON.stringify(data, null, PRETTY_JSON ? 2 : 0);
-    try {
-      fs.writeFileSync(tmp, payload);
-    } catch (e) {
-      // 目录缺失（卷被清理等）：重建后重试一次；其余错误照常抛出。
-      // 正常路径不再每次 mkdirSync（此前每笔写入多一次系统调用）
-      if (e.code !== 'ENOENT') throw e;
-      fs.mkdirSync(this.dir, { recursive: true });
-      fs.writeFileSync(tmp, payload);
-    }
-    fs.renameSync(tmp, file);
+    this._up.run(name, payload);
     this.cache.set(name, data);
+  }
+
+  /** 关闭底层连接（进程退出时 Node 也会自动回收） */
+  close() {
+    try { this.db.close(); } catch (e) { /* 已关闭 */ }
   }
 }
 

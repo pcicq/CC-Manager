@@ -39,7 +39,7 @@ function billMail(uid, opts) {
   ].join('\n');
   const head = [
     'From: ' + (o.from || 'bill@cmbchina.com'),
-    'Subject: ' + (o.subject || (o.bank || '招商银行') + '信用卡账单'),
+    'Subject: ' + (o.subject || (o.bank || '招商银行') + '信用卡电子账单'),
     'Date: Tue, 11 Nov 2026 10:00:00 +0800',
     'Message-ID: <m' + uid + '@bank.com>',
     'MIME-Version: 1.0',
@@ -106,9 +106,14 @@ function makeMyCard(id, bank, name) {
 
       const cons = store.readArray('consumptions');
       check('生成 2 条消费明细', cons.length === 2, String(cons.length));
-      // 回归：账单曾因漏掉 store.write('bills') 而只存在内存里、没落盘
-      check('账单已落盘（bills.json 存在）', fs.existsSync(path.join(dir, 'bills.json')), '文件不存在');
-      check('消费已落盘（consumptions.json 存在）', fs.existsSync(path.join(dir, 'consumptions.json')), '文件不存在');
+      // 回归：账单曾因漏掉 store.write('bills') 而只存在内存里、没落库
+      const { DatabaseSync } = require('node:sqlite');
+      const sdb = new DatabaseSync(path.join(dir, 'cc-manager.db'));
+      const hasRow = (n) => !!sdb.prepare('SELECT 1 FROM kv WHERE name = ?').get(n);
+      check('账单已落库（SQLite kv 有 bills）', hasRow('bills'), 'kv 无 bills');
+      check('消费已落库（SQLite kv 有 consumptions）', hasRow('consumptions'), 'kv 无 consumptions');
+      sdb.close();
+      // 同步状态仍由 mailimport 直接写独立 JSON 文件（不迁移，避免幂等丢失）
       check('账单状态文件已落盘', fs.existsSync(path.join(dir, 'mailState.json')), '文件不存在');
       check('消费金额为正（银行负数已转正）', cons[0] && cons[0].amount === 38, JSON.stringify(cons[0]));
       check('消费关联到持卡', cons[0] && cons[0].myCardId === 'm1');

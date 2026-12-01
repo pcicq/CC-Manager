@@ -81,6 +81,44 @@ function buildMail(opts) {
   }
 
   console.log('');
+  console.log('=== 1b. 搜索范围 sinceDays（0=不限天数）===');
+  {
+    const raw = buildMail({ subject: '招商银行信用卡账单', body: '本期应还 100 元' });
+    const srv = await startServer({ inbox: [{ uid: 201, raw }] });
+    const base = { host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false };
+    try {
+      await imap.fetchUnseen(Object.assign({}, base, { sinceDays: 0 }));
+      const s0 = srv.state.commands.filter((c) => /UID SEARCH/.test(c));
+      check('sinceDays=0 不带 SINCE 条件（扫全部）', s0.length > 0 && s0.every((c) => !/SINCE/.test(c)), JSON.stringify(s0));
+
+      const r30 = await imap.fetchUnseen(Object.assign({}, base, { sinceDays: 30 }));
+      const s30 = srv.state.commands.filter((c) => /UID SEARCH/.test(c));
+      check('sinceDays=30 带 SINCE 条件', s30.some((c) => /SINCE/.test(c)), JSON.stringify(s30));
+      check('sinceDays=30 仍能拉到邮件', r30.mails.length === 1, String(r30.mails.length));
+    } finally { await srv.close(); }
+  }
+
+  console.log('');
+  console.log('=== 1c. fetchRaw 批量流水线（多封）===');
+  {
+    const inbox = [
+      { uid: 301, raw: buildMail({ subject: '账单A', body: '金额 11' }) },
+      { uid: 302, raw: buildMail({ subject: '账单B', body: '金额 22' }) },
+      { uid: 303, raw: buildMail({ subject: '账单C', body: '金额 33' }) },
+    ];
+    const srv = await startServer({ inbox });
+    try {
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      check('批量拉到 3 封', mails.length === 3, String(mails.length));
+      check('UID 顺序正确', mails.map((m) => m.uid).join(',') === '301,302,303', JSON.stringify(mails.map((m) => m.uid)));
+      check('正文不串封', mails[0].text.indexOf('11') >= 0 && mails[1].text.indexOf('22') >= 0 && mails[2].text.indexOf('33') >= 0,
+        JSON.stringify(mails.map((m) => m.text)));
+      const fetches = srv.state.commands.filter((c) => /UID FETCH/.test(c));
+      check('一次性发出多条 FETCH（流水线）', fetches.length === 3, JSON.stringify(fetches));
+    } finally { await srv.close(); }
+  }
+
+  console.log('');
   console.log('=== 2. literal 字节精确性（含多字节中文正文）===');
   {
     // 正文含大量中文，字节数远大于字符数：若客户端按字符切 literal 必然截断
@@ -215,6 +253,67 @@ function buildMail(opts) {
       check('UID 依次对应', mails.map((m) => m.uid).join(',') === '201,202,203,204,205', mails.map((m) => m.uid).join(','));
       check('各封正文未串行', mails.every((m, i) => m.text.indexOf('mail ' + (i + 1)) >= 0),
         mails.map((m) => m.text.trim()).join(' | '));
+    } finally { await srv.close(); }
+  }
+
+  console.log('');
+  console.log('=== 9. 主题关键词过滤（服务端 SUBJECT + 客户端复核）===');
+  {
+    const inbox = [
+      { uid: 301, raw: buildMail({ subject: '中国银行信用卡电子账单', body: 'A' }), subject: '中国银行信用卡电子账单' },
+      { uid: 302, raw: buildMail({ subject: '银行活动通知', body: 'B', messageId: 'promo@bank.com' }), subject: '银行活动通知' },
+      { uid: 303, raw: buildMail({ subject: '招商银行电子账单', body: 'C', messageId: 'cmb@bank.com' }), subject: '招商银行电子账单' },
+    ];
+    const srv = await startServer({ inbox });
+    try {
+      const { mails, matched } = await imap.fetchUnseen({
+        host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code',
+        ca: srv.ca, secure: srv.secure !== false, subjectKeyword: '电子账单',
+      });
+      check('只拉到主题含「电子账单」的 2 封', mails.length === 2, mails.map((m) => m.uid).join(','));
+      check('非账单主题被过滤', !mails.some((m) => m.uid === 302), mails.map((m) => m.uid).join(','));
+      check('matched 与服务端过滤结果一致', matched === 2, String(matched));
+      check('SEARCH 带 CHARSET UTF-8 SUBJECT',
+        srv.state.commands.some((c) => /UID SEARCH CHARSET UTF-8 SUBJECT "电子账单"/.test(c)),
+        JSON.stringify(srv.state.commands));
+    } finally { await srv.close(); }
+  }
+
+  console.log('');
+  console.log('=== 10. 服务器不支持 SUBJECT 搜索 → 自动回退 ===');
+  {
+    const inbox = [
+      { uid: 401, raw: buildMail({ subject: '中国银行信用卡电子账单', body: 'A' }), subject: '中国银行信用卡电子账单' },
+      { uid: 402, raw: buildMail({ subject: '活动通知', body: 'B', messageId: 'p@x' }), subject: '活动通知' },
+    ];
+    const srv = await startServer({ inbox, subjectSearchShouldFail: true });
+    try {
+      const { mails } = await imap.fetchUnseen({
+        host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code',
+        ca: srv.ca, secure: srv.secure !== false, subjectKeyword: '电子账单',
+      });
+      check('BAD 后自动退回全量搜索', mails.length === 1, mails.map((m) => m.uid).join(','));
+      check('客户端兜底过滤掉非账单主题', mails[0] && mails[0].uid === 401, mails.map((m) => m.uid).join(','));
+      const searches = srv.state.commands.filter((c) => /UID SEARCH/.test(c));
+      check('发生过两次 SEARCH（先带主题后全量）', searches.length === 2, JSON.stringify(searches));
+    } finally { await srv.close(); }
+  }
+
+  console.log('');
+  console.log('=== 11. SUBJECT 搜索静默返回 0 封 → 客户端兜底 ===');
+  {
+    const inbox = [
+      { uid: 501, raw: buildMail({ subject: '中国银行信用卡电子账单', body: 'A' }), subject: '中国银行信用卡电子账单' },
+      { uid: 502, raw: buildMail({ subject: '活动通知', body: 'B', messageId: 'p@y' }), subject: '活动通知' },
+    ];
+    const srv = await startServer({ inbox, subjectSearchReturnsEmpty: true });
+    try {
+      const { mails } = await imap.fetchUnseen({
+        host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code',
+        ca: srv.ca, secure: srv.secure !== false, subjectKeyword: '电子账单',
+      });
+      check('0 封后重搜并客户端过滤出 1 封', mails.length === 1, mails.map((m) => m.uid).join(','));
+      check('命中正确的那封', mails[0] && mails[0].uid === 501, mails.map((m) => m.uid).join(','));
     } finally { await srv.close(); }
   }
 

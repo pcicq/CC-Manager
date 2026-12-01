@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.3.5 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.3.5
+docker build -t cc-manager:1.4.0 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.0
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -51,7 +51,7 @@ docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --rest
 | 项 | 说明 |
 |---|---|
 | 运行环境 | Node.js 24 容器 |
-| 存储 | JSON 文件 + Docker 命名卷 |
+| 存储 | SQLite（Node 内置）+ Docker 命名卷 |
 | 定时提醒 | 容器常驻进程轮询 |
 | 访问控制 | 未设 AUTH_TOKEN 时仅回环 |
 | 数据位置 | 自己机器/NAS 的卷 |
@@ -79,6 +79,7 @@ docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --rest
 | 免年费进度 | 消费刷免/笔数刷免显示进度条与剩余额度/笔数；积分抵扣、资产存免为左右滑块开关；刚性/免年费显示徽章 |
 | 消费记录 | 记一笔（日期、金额、12 种支付渠道、分类、备注）；补录消费笔数（只计笔数不记金额） |
 | 消费明细 | 本月/本年/累计三个时段查看，本年按月折叠、累计按年+月两级折叠 |
+| 消费记录（全局） | 顶部导航独立页（在「我的持卡」与「卡/票」之间）：跨全部持卡汇总金额型消费，支持时段 / 来源（邮箱同步 / 文件导入 / 手工）/ 持卡筛选、日期倒序、删除；邮箱同步与本地上传的账单清洗后在此统一呈现。页内两个入口：**邮箱账单同步**（从「我的持卡」迁入）与**导入账单文件**（选银行 + 上传 PDF/EML/HTML/TXT，支持预演） |
 | 权益使用 | 每权益显示重置周期徽章（蓝=自然月/紫=自然年/橙=年费日）与已用/总数进度；可逐笔记录、按次数补录、查各周期历史；次数用完自动拦截 |
 | 卡种数据库 | 列表/新增/编辑/删除；批量导入 CSV；按银行分组收起展开（默认收起） |
 | 导出持卡 | 导出当前持卡对应的卡种信息 CSV（仅 12 项基础信息，不含个人隐私数据） |
@@ -107,10 +108,12 @@ docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --rest
 
 ## 数据与备份
 
-- 所有数据在 Docker 命名卷 `cc-manager-data`（容器内 `/app/data`）中，为 JSON 文件：
-  `cards.json`（卡种库）、`mycards.json`（持卡）、`consumptions.json`（消费记录）、
-  `benefits.json`（权益记录）、`bills.json`（账单流水）、`billGroups.json`（合并账单组）、
-  `notify.json`（提醒配置，仅在配置过时生成）、`settings.json`（主题/排序/折叠状态）。
+- 业务数据在 Docker 命名卷 `cc-manager-data`（容器内 `/app/data`）的 SQLite 数据库 `cc-manager.db` 中，
+  使用 Node 内置 `node:sqlite`（零 npm 依赖）：卡种库、持卡、消费记录、权益记录、账单流水、
+  合并账单组、提醒配置、界面设置等各占 `kv` 表一行；损坏数据移入 `kv_bad` 隔离表，不静默丢弃。
+- 邮箱配置 `imapConfig.json` 与同步状态 `mailState.json` 仍为独立 JSON 文件（同步模块直接读写，
+  不进 SQLite，避免迁移时丢失授权码配置与已处理 UID）。
+- 旧版 `*.json` 业务数据首次启动会自动导入 SQLite，原文件改名为 `*.migrated-<时间戳>` 备份保留。
 - 备份：`docker run --rm -v cc-manager-data:/data -v %cd%:/backup alpine tar czf /backup/cc-manager-backup.tar.gz -C /data .`
   （PowerShell 中 `%cd%` 换成 `$(pwd)` 或绝对路径）
 - **应用内备份（推荐）**：持卡页「备份」按钮下载 `cc-manager-backup-日期.json`，含持卡/权益/消费/账单/账单组与被引用卡种；
@@ -284,8 +287,20 @@ TRUST_PROXY=1
 2. 在「账单同步」弹窗里填：
    - **QQ 邮箱地址**：如 `12345678@qq.com`
    - **授权码**：上一步的 16 位码（**不是 QQ 密码**）
+   - **邮箱文件夹**：账单所在文件夹，默认 `INBOX`；若已把账单归到 QQ 邮箱的「信用卡」文件夹，需填该文件夹的 IMAP 名称
+   - **最近天数**：默认 30；填 **0 = 不限天数（扫全部邮件）**。要用 0 抓历史账单，需先在 QQ 邮箱
+     「设置 → 账号与安全 → POP3/IMAP/SMTP/Exchange/CardDAV 服务」的**收取选项**里把「收取」从「最近 30 天」改成「**全部**」，
+     否则 IMAP 只会暴露近 30 天的邮件（网页端搜到的历史账单在协议层看不到）
+   - **主题包含关键词**：默认 `电子账单`，只抓主题含此词的邮件；显式留空 = 不过滤（一般不用改）
    - 勾选「每 30 分钟自动拉取账单邮件」（不勾选则只能手动触发）
 3. 点「保存配置」，然后先点「**预演（不写库）**」验证解析结果，确认无误再「立即同步」
+
+**主题过滤的工作方式**：默认按 `电子账单` 过滤——IMAP 服务端先按 `SUBJECT` 筛一遍（省流量），
+客户端再按**解码后的主题**复核一次，防止中文编码导致漏筛。若服务器不支持该搜索，
+会自动退回全量搜索并由客户端兜底过滤。只有主题含「电子账单」四字的邮件才被识别为账单，
+营销邮件、扣款通知等一律跳过。
+⚠️ 关键词必须与实际主题**连续匹配**：主题是「电子合并账单」时不含连续「电子账单」四字，会被过滤；
+若你的账单确为这类变体，可在页面把关键词改成实际主题词。
 
 > **安全说明**：授权码存于 `data/imapConfig.json`（与推送凭证 `notify.json` 同一套明文机制），
 > GET 接口只返回掩码（`••••` + 末 4 位）、不回传真值。
@@ -329,8 +344,13 @@ IMAP_ENABLED=1
 
 ### 各家银行邮件格式差异
 
-不同银行的邮件版式差异很大（HTML 表格 / 纯文本 / 图片版），解析规则集中在
+不同银行的邮件版式差异很大（HTML 表格 / 纯文本 / PDF 附件），解析规则集中在
 `server/mailbill.js` 的 `AMOUNT_RULES` / `DATE_RULES` 规则表里，收到新样本只需加规则、不必改骨架。
+
+**PDF 附件账单**：中行等银行的邮件正文只有一句「请查收」，账单全在 PDF 附件里。
+正文解析不出账单要素时会自动回退到 PDF：`server/pdftext.js` 用内置 `zlib` 解压 PDF 流、
+解析 ToUnicode CMap 还原文字（零 npm 依赖），再由 `server/mailbill.js` 提取金额、还款日、
+账单日、卡尾号与消费明细。扫描版（图片）PDF 没有文字层，暂不支持。
 
 **目前支持的识别标签**：
 
@@ -338,11 +358,58 @@ IMAP_ENABLED=1
 |---|---|
 | 金额 | 本期应还金额 / 本期应还 / 账单金额 / 应还金额 / 合计金额、最低还款额、账户总余额 |
 | 日期 | 到期还款日 / 最后还款日 / 还款截止日、账单日 / 出账日 |
-| 卡号 | 尾号 1234、卡号 ****5678 |
+| 卡号 | 尾号 1234、卡号 ****5678（自动还款/活期账户等储蓄卡尾号会排除） |
 | 银行 | 按发件人域名与主题识别（招行/交行/农行/工行/建行/中行/中信/浦发/兴业/光大/平安/广发/民生） |
+
+**专用版式解析器**（同一行标签解析不了时按发件人+版式特征分派）：
+
+| 银行 | 发件人 | 版式 | 明细规则 | 专属清洗 |
+|---|---|---|---|---|
+| 广发 | `creditcard@cgbchina.com.cn` | 一行一笔，`(消费)/(还款)/(退款)` 写在括号里 | 正数=消费；还款/退款负数标记跳过 | 去类型前缀与货币单位 |
+| 招商 | `ccsvc@message.cmbchina.com` | 纵向表格，交易日/摘要/金额/卡尾各占一行，日期仅 MMDD | 年份取账单月份；正数=消费、负数=还款 | 去 CN 国家码与商家序号 |
+| 中国银行 | PDF 附件 | FlateDecode 流解压 + ToUnicode CMap | 交易日聚合 | 去页码 |
+
+> 三家银行的发件人、版式特征、解析入口、清洗规则集中在 `server/mailbill.js` 的 `BILL_TEMPLATES` 注册表。
+> 解析分派与消费明细清洗都按模板走，避免通用规则在不同银行间串台；**新增银行只需在注册表加一条模板**，
+> 不改解析骨架。模板需「发件人 + 版式特征」双命中才生效，否则回退通用解析。
 
 > 识别不出来的邮件会在同步结果里标为「未识别到账单金额」，**不会写错数据**。
 > 把真实邮件样本给我即可补规则。
+
+### 消费明细清洗与展示
+
+同步解析出的逐笔消费会先清洗再入库（`server/mailbill.js` 的 `cleanMailTxn()`）：
+
+- 摘要去掉完整卡号与 `**** 3305` 这类掩码尾号、页码 / 页脚噪声，压缩多余空白
+- 金额统一转正；退款 / 还款行不进入消费记录
+- 按摘要关键词推断支付渠道与消费分类；入库明细标记 `source: 'mail'`
+- **每笔明细独立成一条消费记录**，不汇总；判重按「日期 + 金额 + 完整摘要 + 卡尾号」，
+  空摘要不会被误判为重复（旧版用摘要前缀匹配，会把不同明细吞掉）
+
+每条明细附带闭环字段，便于对账与回溯：
+
+| 字段 | 含义 |
+|---|---|
+| `bank` | 银行标签，优先取账单邮件识别出的银行（比持卡表更贴近真实交易银行） |
+| `cardTail` | 脱敏卡号，只保留后 4 位，不存完整卡号 |
+| `mailUid` | 来源邮件 UID，可回溯到原始账单邮件（`source=file` 时为空） |
+| `source` | `mail` = 邮箱同步，`file` = 消费记录页上传账单文件；手工记录无此字段 |
+| `sourceFile` | `source=file` 时的来源文件名，悬停来源徽章可见 |
+
+清洗后的金额型消费统一在顶部导航 **「消费记录」** 页呈现（位于「我的持卡」与「卡/票」之间），
+表格直接显示银行徽章、`**** 3305` 形式的脱敏卡号与来源标记（悬停可见邮件 UID 或来源文件名），
+可按本月 / 本年 / 累计、来源（邮箱同步 / 文件导入 / 手工）、持卡筛选，按日期倒序，支持删除。
+
+页内两个账单入口：
+
+- **邮箱账单同步**：原「我的持卡」页按钮迁入，配置与预演逻辑不变（见上一节）。
+- **导入账单文件**：先选银行，再上传 `.pdf / .eml / .html / .htm / .txt`（≤12MB，base64 传输需为 20MB 请求体上限留余量）。
+  文件按所选银行走对应模板解析（用户选的银行优先于自动推断），每笔明细独立成一条消费记录；
+  上传前可点「预演（不写库）」确认匹配持卡、账单金额与明细条数。重复导入按
+  「日期 + 金额 + 完整摘要 + 卡尾号」判重，不会重复入库。若「我的持卡」里没有同银行的卡，
+  会明确报错并提示先添加，不会把账单挂到别家银行的卡上。
+
+对应接口 `GET /api/consumptions` 与 `POST /api/bills/import`；按卡的原有消费明细入口保持不变。
 
 ## 批量导入 CSV
 
@@ -361,17 +428,18 @@ IMAP_ENABLED=1
 ## 与原版的差异
 
 - 原版为 Windows/Mac 桌面程序（后台服务 + 托盘图标）；Docker 版为 Web 服务，任意设备浏览器访问
-- 原版数据为加密存储；Docker 版为明文 JSON（方便备份和迁移，容器请放在可信环境使用）
+- 原版数据为加密存储；Docker 版业务数据为明文 SQLite，邮箱配置/同步状态为明文 JSON（方便备份和迁移，容器请放在可信环境使用）
 - 内置卡种库为示例数据（83 张/15 家银行），与原版 82 张的清单不完全相同，可自行导入补充
 - 未实现：托盘/菜单栏图标（容器内无桌面环境意义）、自动打开浏览器
 
 ## 技术栈
 
-- 后端：Node.js 原生 `http` 模块，**零 npm 依赖**（路由、JSON 存储、CSV 解析、IMAP 协议、MIME 解码均为内置实现）
+- 后端：Node.js 原生 `http` 模块，**零 npm 依赖**（路由、SQLite 存储、CSV 解析、IMAP 协议、MIME 解码均为内置实现）
 - 前端：原生 JS SPA + CSS 变量主题，无构建步骤
-- 存储：JSON 文件 + 临时文件原子写入
+- 存储：Node 内置 `node:sqlite`（KV 表，事务原子写入）；邮箱配置/同步状态仍为独立 JSON 文件
 - 镜像：`node:24-alpine`，非 root 用户运行，带健康检查
 - 账单邮件同步：Node 原生 `tls` 手写 IMAP4 客户端（`server/imap.js`），MIME 解码（QP/base64/GBK）同文件内实现
+- PDF 附件解析：`server/pdftext.js` 手写 FlateDecode 解压 + ToUnicode CMap 解码，零 npm 依赖
 
 ## 本地开发（不起容器）
 
@@ -383,7 +451,7 @@ DATA_DIR=./data node server/index.js
 
 ## 开发自检（可选）
 
-九套自动化验证脚本，均无需额外依赖（`ui-test` 需 jsdom）：
+十二套自动化验证脚本，均无需额外依赖（`ui-test` 需 jsdom）：
 
 | 脚本 | 覆盖范围 | 断言数 |
 |------|---------|--------|
@@ -391,10 +459,13 @@ DATA_DIR=./data node server/index.js
 | `tools/notify-test.js` | 提醒引擎：五通道推送、去重、年费达标判定、权益生命周期与接口边界、合并账单组、**数据文件类型安全与损坏隔离、sentLog 淘汰**、wecom 微信兼容模式转换、**SSRF IPv6 等价写法拦截 / CSV 公式注入消毒 / TRUST_PROXY 与 query token 白名单** | 226 |
 | `tools/backup-test.js` | 备份导出/导入：merge 幂等、replace 全量替换、卡种四元组映射、外键回填、导入上限 | 54 |
 | `tools/qa-wecom-e2e.js` | 企业微信通道端到端：mask 回显、test 推送结构、前端 collect 一致性、卡片 DOM 归属 | 35 |
-| `tools/imap-test.js` | IMAP 客户端：TLS 连接、登录、选箱、UID 搜索/拉取、**literal 字节精确性（中文正文不截断）**、MIME 解码（QP/base64/GBK/multipart） | 22 |
-| `tools/mailbill-test.js` | 账单邮件解析：金额/日期归一、HTML 表格与纯文本、**汇总行不误判为明细**、负数转正与退款标记 | 53 |
-| `tools/mailimport-test.js` | 账单同步链路：解析→匹配持卡→写库、**幂等（重复拉取不重复写）**、账单同月唯一、dryRun 预演不落盘 | 39 |
-| `tools/mailconfig-test.js` | 前端邮箱配置：保存生效、**授权码只回掩码**、掩码串视为不修改、环境变量预置时锁定 | 32 |
+| `tools/imap-test.js` | IMAP 客户端：TLS 连接、登录、选箱、UID 搜索/拉取、**literal 字节精确性（中文正文不截断）**、MIME 解码（QP/base64/GBK/multipart）、**主题过滤与不支持/静默 0 封的回退**、**sinceDays=0 不带 SINCE 条件** | 38 |
+| `tools/mailbill-test.js` | 账单邮件解析：金额/日期归一、HTML 表格与纯文本、**汇总行不误判为明细**、负数转正与退款标记、储蓄卡尾号排除、**广发/招行专用版式、模板注册表与按行清洗** | 97 |
+| `tools/mailimport-test.js` | 账单同步链路：解析→匹配持卡→写库、**幂等（重复拉取不重复写）**、账单同月唯一、dryRun 预演不落盘 | 41 |
+| `tools/mailconfig-test.js` | 前端邮箱配置：保存生效、**授权码只回掩码**、掩码串视为不修改、环境变量预置时锁定、**主题关键词配置与清空**、**sinceDays=0 配置与越界钳制** | 48 |
+| `tools/consumptions-test.js` | 全局消费记录：`cleanMailTxn()` 去噪与渠道/分类推断、`/api/consumptions` 跨卡汇总与筛选、日期倒序、排除笔数型、**明细逐条落库与银行/卡尾/邮件 UID 闭环字段** | 21 |
+| `tools/billimport-test.js` | 账单文件导入：参数校验与大小上限、TXT/EML/PDF 三种格式、**模板命中与银行覆盖**、dryRun 不写库、重复导入幂等、`source=file` 筛选、无匹配卡拦截 | 41 |
+| `tools/pdfbill-test.js` | PDF 附件账单：文本提取、金额/还款日/卡尾解析、MIME 附件还原、端到端入库 | 23 |
 | `tools/ui-test.js` | 前端逻辑：页面渲染、抽屉、记一笔、补录、权益超限拦截、编辑持卡、卡种库、主题切换、**合并账单组交互（含成员移出）** | 75 |
 
 ```bash
@@ -406,6 +477,9 @@ node tools/imap-test.js              # 本地模拟 IMAP 服务器（自签证�
 node tools/mailbill-test.js          # 纯逻辑，直接跑
 node tools/mailimport-test.js        # 本地模拟 IMAP + 临时数据目录，直接跑
 node tools/mailconfig-test.js        # 纯逻辑，直接跑
+node tools/consumptions-test.js      # 本地 mock 服务 + 临时数据目录，直接跑
+node tools/billimport-test.js        # 本地 mock 服务 + 临时数据目录，直接跑（PDF 用例样本缺失时跳过）
+node tools/pdfbill-test.js           # 真实中行 PDF 样本，直接跑
 
 npm i -g jsdom                       # ui-test 需要 jsdom
 node server/index.js &               # 先起服务
@@ -433,7 +507,8 @@ NODE_PATH=<jsdom所在node_modules> node tools/ui-test.js
 | PUT/DELETE | /api/mycards/:id | 持卡编辑/删除 |
 | POST | /api/mycards/:id/consumptions | 记一笔消费 |
 | POST | /api/mycards/:id/consumptions/count | 补录消费笔数 |
-| GET | /api/mycards/:id/consumptions?scope=month\|year\|all | 消费明细 |
+| GET | /api/consumptions?scope=month\|year\|all&source=all\|mail\|file\|manual&myCardId=\<id\> | 全局消费记录（跨卡汇总；每条带 `bank` / `cardTail` / `mailUid` / `sourceFile` 闭环字段，响应含 records/total/count，日期倒序） |
+| GET | /api/mycards/:id/consumptions?scope=month\|year\|all | 消费明细（按卡） |
 | POST | /api/mycards/:id/benefits/:idx/usage | 权益记一笔 |
 | POST | /api/mycards/:id/benefits/:idx/count | 权益补录次数 |
 | GET | /api/mycards/:id/benefits/:idx/history | 权益周期历史 |
@@ -441,6 +516,7 @@ NODE_PATH=<jsdom所在node_modules> node tools/ui-test.js
 | PUT/DELETE | /api/bills/:id | 账单标记已还/删除 |
 | POST | /api/mycards/:id/bills/generate | 生成本期账单 |
 | POST | /api/mails/sync | 账单邮件同步（body: `{dryRun}` 预演不写库） |
+| POST | /api/bills/import | 账单文件导入（body: `{bank, fileName, base64, dryRun}`；`dryRun=true` 只预演不写库；支持 PDF/EML/HTML/TXT） |
 | GET | /api/mails/status | 邮箱配置状态与已处理邮件数 |
 | GET/PUT | /api/mails/config | 邮箱配置读写（授权码只回掩码，环境变量预置时只读） |
 | GET/POST | /api/billgroups | 合并账单组查询/新建（校验组内同还款日） |

@@ -1,0 +1,150 @@
+'use strict';
+
+/* PDF 附件账单同步测试：纯 Node 解压 PDF → 解析 → 匹配持卡 → 入库
+ *
+ * 用真实中行账单 PDF 做样本，覆盖「邮件正文只有一句请查收、账单全在 PDF 附件」的场景。
+ * 样本不存在时跳过 PDF 相关用例，不阻塞其他回归。
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const pdftext = require('../server/pdftext');
+const mb = require('../server/mailbill');
+const imap = require('../server/imap');
+const mailimport = require('../server/mailimport');
+const { startServer } = require('./imap-test-server');
+const { Store } = require('../server/db');
+
+const SAMPLE = path.join(os.homedir(), 'Downloads', '中国银行信用卡电子合并账单2026年11月账单.PDF');
+const SUBJECT = '中国银行信用卡电子账单2026年11月账单';
+const FROM = 'boczhanddan@bankofchina.com';
+
+let passed = 0, failed = 0;
+function check(name, cond, detail) {
+  if (cond) { passed++; console.log('  ✅ ' + name); }
+  else { failed++; console.log('  ❌ ' + name + (detail ? '  → ' + detail : '')); }
+}
+
+function makeMyCard() {
+  return {
+    id: 'm1', cardId: 'c1', bank: '中国银行', name: '中行金卡', org: '银联', level: '金卡',
+    annualFee: 0, waiverType: '免年费', waiverCondition: '0', waiverPolicy: '',
+    cardTail: '3305', lastPayDate: '', billDay: 23, graceDays: 3,
+    repayMode: 'fixed', repayValue: 13,
+  };
+}
+
+/* 构造一封「正文只有请查收 + PDF 附件」的账单邮件 */
+function makePdfMail(uid, buf) {
+  const lines = [
+    'From: ' + FROM,
+    'Subject: ' + SUBJECT,
+    'Date: Wed, 25 Nov 2026 12:36:00 +0800',
+    'Message-ID: <pdf' + uid + '@bank.com>',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="BND"',
+    '',
+    '--BND',
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    '中国银行信用卡电子合并账单，可查看和下载，请查收！',
+    '--BND',
+    'Content-Type: application/pdf; name="statement.pdf"',
+    'Content-Disposition: attachment; filename="statement.pdf"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    buf.toString('base64'),
+    '--BND--',
+    '',
+  ];
+  // 整封邮件按 UTF-8 落字节：头部中文由 decodeMimeWords 的启发式还原，
+  // 若按 latin1 截断，中文会变成不可逆乱码（真实邮件不会这样构造）。
+  return { uid, raw: Buffer.from(lines.join('\r\n'), 'utf8') };
+}
+
+(async () => {
+  if (!fs.existsSync(SAMPLE)) {
+    console.log('⚠️ 样本不存在，跳过 PDF 用例：' + SAMPLE);
+  } else {
+    const buf = fs.readFileSync(SAMPLE);
+
+    console.log('=== 1. PDF 文本提取（零 npm 依赖） ===');
+    const lines = pdftext.extractLines(buf);
+    check('提取到文本行', lines.length > 50, String(lines.length));
+    check('含账单标题', lines.some((l) => l.indexOf('中国银行信用卡账单') >= 0));
+    check('含到期还款日标签', lines.some((l) => l.indexOf('到期还款日') >= 0));
+    check('含金额 192.82', lines.indexOf('192.82') >= 0);
+    check('含还款日 2026-12-13', lines.indexOf('2026-12-13') >= 0);
+
+    console.log('');
+    console.log('=== 2. PDF 账单解析 ===');
+    const r = mb.parseBillPdf(buf, { mail: { subject: SUBJECT, from: FROM } });
+    check('解析成功', r.ok === true, r.reason);
+    check('金额 192.82 元（非分）', r.amount === 192.82, String(r.amount));
+    check('到期还款日 2026-12-13', r.dueDate === '2026-12-13', r.dueDate);
+    check('账单日 2026-11-23', r.statementDate === '2026-11-23', r.statementDate);
+    check('账单月份 2026-11', r.month === '2026-11', r.month);
+    check('卡尾号 3305', r.cardTail === '3305', r.cardTail);
+    check('银行 中国银行', r.bank === '中国银行', r.bank);
+    check('消费明细已提取', r.txns.length >= 10, String(r.txns.length));
+
+    console.log('');
+    console.log('=== 3. MIME 附件收集 ===');
+    const parsed = imap.parseMessage(makePdfMail(500, buf).raw);
+    check('解析出 1 个附件', parsed.attachments.length === 1, String(parsed.attachments.length));
+    check('正文仍是「请查收」', /请查收/.test(parsed.text), parsed.text);
+    const att = parsed.attachments[0];
+    check('附件名 statement.pdf', att && att.filename === 'statement.pdf', att && att.filename);
+    check('附件字节完整还原', !!(att && att.buf.equals(buf)), String(att && att.buf.length));
+
+    console.log('');
+    console.log('=== 4. 端到端：正文无要素 → PDF 回退 → 入库 ===');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdfbill-'));
+    const store = new Store(dir);
+    store.write('mycards', [makeMyCard()]);
+    let srv;
+    try {
+      srv = await startServer({ inbox: [makePdfMail(501, buf)] });
+      const envKeys = ['IMAP_USER', 'IMAP_PASS', 'IMAP_HOST', 'IMAP_PORT'];
+      const envOld = {};
+      envKeys.forEach((k) => { envOld[k] = process.env[k]; });
+      process.env.IMAP_USER = 'u@qq.com';
+      process.env.IMAP_PASS = 'code';
+      process.env.IMAP_HOST = '127.0.0.1';
+      process.env.IMAP_PORT = String(srv.port);
+      const origFetch = imap.fetchUnseen;
+      imap.fetchUnseen = (opts) => origFetch(Object.assign({}, opts, { ca: srv.ca, secure: srv.secure !== false }));
+      try {
+        const out = await mailimport.syncBills(store, {});
+        check('同步成功', out.ok === true, out.error);
+        check('导入 1 封', out.imported === 1, String(out.imported));
+        check('结果标记 PDF 来源', out.results[0] && out.results[0].source === 'pdf',
+          JSON.stringify(out.results[0] && out.results[0].source));
+        const bills = store.readArray('bills');
+        check('账单金额 192.82', bills[0] && bills[0].amount === 192.82, JSON.stringify(bills[0]));
+        check('账单还款日 2026-12-13', bills[0] && bills[0].dueDate === '2026-12-13', bills[0] && bills[0].dueDate);
+        check('账单月份 2026-11', bills[0] && bills[0].month === '2026-11', bills[0] && bills[0].month);
+      } finally {
+        imap.fetchUnseen = origFetch;
+        envKeys.forEach((k) => {
+          if (envOld[k] === undefined) delete process.env[k];
+          else process.env[k] = envOld[k];
+        });
+      }
+    } finally {
+      if (srv && srv.close) await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  console.log('');
+  console.log('========================================');
+  console.log('结果: 通过 ' + passed + ' / 失败 ' + failed);
+  process.exit(failed ? 1 : 0);
+})().catch((e) => {
+  console.error('测试异常:', (e && e.stack) || e);
+  process.exit(1);
+});

@@ -98,6 +98,8 @@ function decodeEntities(s) {
   return String(s || '')
     .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&apos;/gi, "'")
+    // 招行新版账单用 &yen; 表示金额（&yen; -35.98），不解码会让 isMoney 认不出
+    .replace(/&yen;/gi, '¥')
     .replace(/&#(\d+);/g, (m, d) => String.fromCharCode(Number(d)))
     .replace(/&#x([0-9a-fA-F]+);/g, (m, h) => String.fromCharCode(parseInt(h, 16)));
 }
@@ -131,11 +133,32 @@ const DATE_RULES = [
  * 顺序有讲究：先匹配显式「尾号」，再匹配「卡号」上下文（取其后的数字），
  * 最后才是裸的 ****1234 形态（避免从完整卡号 6222****5678 里取到前半段）。
  */
+// 注意：这里只能用行内空白 [ \t]，不能用 \s —— \s 含 \n，会让「卡号：****1617」
+// 跨行吃到下一行日期的年份（2024/11/18 → 卡尾被识别成 2024），实测踩过。
 const CARD_TAIL_RULES = [
-  /尾\s*号\s*[:：]?\s*(\d{4})/,
-  /(?:信用卡号|卡号|卡)\s*[:：]?\s*(?:[*＊\s]*\d{4}[*＊\s]*)*(\d{4})\b/,
-  /[*＊]{2,}\s*(\d{4})\b/,
+  /尾[ \t]*号[ \t]*[:：]?[ \t]*(\d{4})/,
+  /(?:信用卡号|卡号|卡)[ \t]*[:：]?[ \t]*(?:[*＊ \t]*\d{4}[*＊ \t]*)*(\d{4})\b/,
+  /[*＊]{2,}[ \t]*(\d{4})\b/,
 ];
+
+/* 还款/储蓄账户语境里的尾号属于储蓄卡，不是信用卡尾号。
+ * 招商等银行账单在「自动还款说明」里写「活期账户：************0915」，
+ * 直接跑掩码规则会把储蓄卡尾号误当成信用卡尾号 → 自动建错卡。
+ * 只抹掉这类行里的掩码尾号；同一行若还有真实卡尾（如显式「尾号 7645」）仍可被提取。 */
+const DEBIT_ACCOUNT_WORDS = /活期账户|自动还款账户|还款账户|扣款账户|储蓄卡|借记卡|储蓄账户/;
+
+function extractCardTail(lines) {
+  const cleaned = (lines || []).map((line) => (
+    DEBIT_ACCOUNT_WORDS.test(line)
+      ? String(line).replace(/[*＊]{2,}\s*\d{4}\b/g, ' ')
+      : line
+  )).join('\n');
+  for (const re of CARD_TAIL_RULES) {
+    const m = re.exec(cleaned);
+    if (m) return m[1];
+  }
+  return '';
+}
 
 /* 从一行里抽出「标签: 值」的值部分。
  * 兼容全角冒号、竖线分隔、空白分隔三种形态。
@@ -236,6 +259,469 @@ function isTxnLine(line) {
   return parseTxnLine(line, null) !== null;
 }
 
+/* ---------- 银行专用解析器 ---------- */
+/* 为什么需要专用：广发明细是「一行一笔」且类型写在括号里（(消费)/(还款)/(退款)），
+ * 招行明细是纵向表格（交易日/摘要/金额/卡尾各占一行）且日期是 MMDD、正数=消费负数=还款。
+ * 通用 parseTxnLine 按「同一行有日期+金额」判定，对这两家会把入账日/金额残留混进摘要，故单独解析。 */
+
+/* 广发：交易日期 入账日期 (消费|还款|退款)摘要 金额 人民币 入账金额 人民币 */
+function parseCgbLines(lines) {
+  const out = [];
+  const RE = /^(\d{4}\/\d{2}\/\d{2})\s+(\d{4}\/\d{2}\/\d{2})\s+\(([^)]+)\)\s*(.+?)\s+([-+]?[\d,]+\.\d{2})\s+人民币/;
+  for (const line of lines) {
+    const m = RE.exec(line);
+    if (!m) continue;
+    const kind = m[3];
+    const cents = toCents(m[5]);
+    if (cents == null || cents === 0) continue;
+    const refund = /退款|还款|返还|退货/.test(kind) || cents < 0;
+    out.push({
+      date: toDateStr(m[1], null),
+      amount: Math.abs(centsToYuan(cents)),
+      desc: m[4].replace(/\s+/g, ' ').trim().slice(0, 60),
+      refund, signed: centsToYuan(cents),
+    });
+  }
+  return out;
+}
+
+/* 广发双账户账单（2023 起）明细：卡号行后每 6 行一笔——
+ * 交易日 / 记账日 / (类型)摘要 / 金额 / 币种 / 入账金额。
+ * 与横向版 parseCgbLines 互补：横向版是一行一笔，本版是纵向 6 行块。 */
+function parseCgbVerticalLines(lines) {
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i].trim();
+    // 块起点：卡号行「卡号：****1617（尊享分期账户）」
+    if (!/^卡号[:：]/.test(line)) { i++; continue; }
+    let j = i + 1;
+    while (j < lines.length) {
+      const d1 = lines[j].trim();
+      if (!/^\d{4}\/\d{2}\/\d{2}$/.test(d1)) break;
+      const d2 = (lines[j + 1] || '').trim();
+      if (!/^\d{4}\/\d{2}\/\d{2}$/.test(d2)) break;
+      const desc = (lines[j + 2] || '').trim();
+      const amt = (lines[j + 3] || '').trim();
+      const cur = (lines[j + 4] || '').trim();
+      const am2 = (lines[j + 5] || '').trim();
+      const m = /^([\d,]+\.\d{2})$/.exec(amt);
+      if (!m || !cur || !desc || !/^([\d,]+\.\d{2})$/.test(am2)) break;
+      const cents = toCents(m[1]);
+      if (cents != null && cents !== 0) {
+        const km = /^\(([^)]+)\)\s*(.*)$/.exec(desc);
+        const kind = km ? km[1] : '';
+        const text = km ? km[2] : desc;
+        const refund = /退款|还款|返还|退货|赠送/.test(kind) || cents < 0;
+        out.push({
+          date: toDateStr(d1, null), amount: Math.abs(centsToYuan(cents)),
+          desc: text.replace(/\s+/g, ' ').trim().slice(0, 60), refund, signed: centsToYuan(cents),
+        });
+      }
+      j += 6;
+    }
+    i = j + 1;
+  }
+  return out;
+}
+
+/* 广发汇总：表头「卡号末四位 本期账单金额...」后跟两行——卡尾行 + 金额/还款日行。
+ * 还款日与账单日在金额行里，用 firstDate 按出现顺序取（第 1 个是最后还款日）。 */
+function parseCgbSummary(lines) {
+  const out = { amount: null, dueDate: '', statementDate: '', month: '', cardTail: '' };
+  // 表头两种版式：① 同行「卡号末四位 本期账单金额」（旧版）；
+  // ② 纵向两行「卡号末四位」+「本期/当期账单金额」（2024 双账户版）。
+  let hdr = lines.findIndex((l) => /卡号末四位\s*(?:本期|当期)账单金额/.test(l));
+  if (hdr < 0) {
+    const idx = lines.findIndex((l) => /^卡号末四位\s*$/.test(l.trim()));
+    if (idx >= 0 && lines.slice(idx + 1, idx + 4).some((l) => /(?:本期|当期)账单金额/.test(l))) hdr = idx;
+  }
+  if (hdr >= 0) {
+    // 双账户版（尊享分期+普通）：金额是各账户之和，逐账户累加。
+    // 两种版式：同行「（尊享分期账户） 7,916.67 ...」或账户名独占行、金额在下一行。
+    let dualSum = 0, dualSeen = false;
+    for (let i = hdr + 1; i <= Math.min(lines.length - 1, hdr + 12); i++) {
+      const line = lines[i];
+      if (/^\d{4}$/.test(line.trim())) { out.cardTail = line.trim(); continue; }
+      // 同行形态
+      const dm = /（(?:尊享分期账户|普通账户)）\s+([\d,]+\.\d{2})/.exec(line);
+      if (dm) { dualSum += toCents(dm[1]); dualSeen = true; continue; }
+      // 账户名独占行：往后 3 行内取第一个纯金额
+      if (/^（(?:尊享分期账户|普通账户)）$/.test(line.trim())) {
+        for (let j = i + 1; j <= Math.min(lines.length - 1, i + 3); j++) {
+          const sm = /^([\d,]+\.\d{2})$/.exec(lines[j].trim());
+          if (sm) { dualSum += toCents(sm[1]); dualSeen = true; break; }
+        }
+      }
+      const amt = firstStrictAmount(line);
+      if (amt != null && amt > 0 && out.amount == null) out.amount = centsToYuan(amt);
+      const dates = line.match(/\d{4}\/\d{2}\/\d{2}/g) || [];
+      for (const d of dates) {
+        const norm = toDateStr(d, null);
+        if (!norm) continue;
+        if (!out.dueDate) out.dueDate = norm;
+        else if (!out.statementDate) out.statementDate = norm;
+      }
+    }
+    if (dualSeen) out.amount = centsToYuan(dualSum);
+  }
+  // 账单周期行里也带账单日：账单周期:2026/09/20-2026/10/19 账单日:2026/10/19
+  for (const line of lines) {
+    const m = /账单日\s*[:：]?\s*(\d{4}\/\d{2}\/\d{2})/.exec(line);
+    if (m) { out.statementDate = toDateStr(m[1], null); break; }
+  }
+  if (out.statementDate) out.month = monthOf(out.statementDate);
+  return out;
+}
+
+/* 招行纵向表格：表头「交易日/记账日/交易摘要/人民币金额/卡号末四位」。
+ * 每笔块以 MMDD 交易日开始，可能跟 MMDD 记账日，接着摘要文字，
+ * 然后 ￥[-]金额、卡尾 4 位、交易地金额。正数=消费，负数=还款。 */
+function parseCmbLines(lines, defaultYear, outMeta, opts) {
+  const out = [];
+  const noHeader = !!(opts && opts.noHeader);
+  // 新版招行账单的卡尾不是掩码行，而是明细块里「金额行后紧跟的 4 位数字」，
+  // extractCardTail 的掩码规则认不出；通过 outMeta 把明细里见到的卡尾带出去。
+  const seenTails = new Set();
+  let hdr;
+  if (noHeader) {
+    // 旧版（2018 年）极简账单没有「交易日/交易摘要」表头，
+    // 明细直接从「4 位 MMDD 交易日」行开始，跳过前面的金额汇总区。
+    hdr = lines.findIndex((l, i) => /^\d{4}$/.test(l.trim()) && /^\d{4}$/.test((lines[i + 1] || '').trim()));
+    if (hdr < 0) hdr = lines.findIndex((l) => /^\d{4}$/.test(l.trim()));
+    if (hdr < 0) return out;
+    hdr = hdr - 1; // 让主循环从该 4 位行开始处理
+  } else {
+    // 招行表头是纵向排列：交易日 / 记账日 / 交易摘要 / 卡号末四位 各占一行，
+    // 不能要求同一行同时包含三个词——找「交易日」行，再向后看几行确认。
+    hdr = lines.findIndex((l) => /^交易日\s*$/.test(l.trim()));
+    if (hdr < 0) hdr = lines.findIndex((l) => /交易日/.test(l));
+    if (hdr < 0) return out;
+    const hdrWindow = lines.slice(hdr, hdr + 12).join('\n');
+    if (!/交易摘要/.test(hdrWindow) || !/卡号末四位/.test(hdrWindow)) return out;
+  }
+  let cur = null;
+  const flush = () => {
+    if (!cur) return;
+    let moneyIdx = -1, amount = null;
+    for (let i = cur.parts.length - 1; i >= 0; i--) {
+      const m = /^[￥¥]\s*([-+]?\s*[\d,]+\.\d{2})$/.exec(cur.parts[i].trim());
+      if (m) { amount = toCents(m[1]); moneyIdx = i; break; }
+    }
+    if (amount != null && moneyIdx >= 0) {
+      // 新版招行表头是中英双语纵向排列（Trans/Date/Post/Date/Description/RMB Amount...），
+      // 其中的 "/" "Trans" 等碎片若混入 parts 会产出 "/ /" 这种噪声摘要，先剔掉。
+      const desc = cur.parts.filter((_, i) => {
+        if (i === moneyIdx) return false;
+        const p = cur.parts[i].trim();
+        return p && !/^[\/\-\s]+$/.test(p) && !/^(Trans|Post|Date|Description|Amount|Country|Card|Number|Original|last|digits|\(|\))$/i.test(p);
+      }).join(' ').replace(/\s+/g, ' ').trim();
+      if (desc) {
+        // 招行符号约定：正数=消费、负数=还款，只看金额符号，不扫摘要文字
+        // （账单末尾说明里含「还款/负向」会把正常消费误标退款）。
+        const refund = amount < 0;
+        const year = defaultYear || new Date().getFullYear();
+        out.push({
+          date: cur.date ? year + '-' + cur.date.slice(0, 2) + '-' + cur.date.slice(2) : '',
+          amount: Math.abs(centsToYuan(amount)), desc: desc.slice(0, 60),
+          refund, signed: centsToYuan(amount),
+        });
+      }
+    }
+    cur = null;
+  };
+  const isMoney = (s) => /^[￥¥]\s*[-+]?\s*[\d,]+\.\d{2}$/.test(s.trim());
+  let hasMoney = false;
+  for (let i = hdr + 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    // 明细表之后是积分/说明/温馨提示，不是交易——遇到就收尾，避免把长段说明并入摘要
+    if (/^(★|注[：:]|※|积分类型|温馨提示|更多)。*|^[★※]/.test(line)) { flush(); break; }
+    // 4 位数字两种含义：① 金额行之后紧跟的是「卡号末四位」，跳过；
+    // ② 再往后的（交易地金额之后）是下一笔「MMDD 交易日」，开新块。
+    if (/^\d{4}$/.test(line)) {
+      if (hasMoney) { hasMoney = false; seenTails.add(line); continue; } // 卡尾，跳过并清零，下一 4 位即新交易日
+      // 紧跟着的第二个 4 位是「记账日」，归入当前块而非新开一笔
+      if (cur && !cur.parts.length && !cur.postDate) { cur.postDate = line; continue; }
+      flush();
+      cur = { date: line, parts: [] };
+      continue;
+    }
+    if (!cur) continue;
+    if (isMoney(line)) { cur.parts.push(line); hasMoney = true; continue; }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(line)) continue; // 完整日期（表头等）
+    if (/^[-\d,.]+$/.test(line)) continue; // 卡尾/交易地金额等纯数字行
+    cur.parts.push(line);
+  }
+  flush();
+  if (outMeta && seenTails.size) {
+    // 优先取与正文卡尾掩码一致的那个；都没有则取出现次数最多的（主卡）
+    outMeta.cardTail = Array.from(seenTails).sort((a, b) => {
+      const ca = lines.filter((l) => l.trim() === a).length;
+      const cb = lines.filter((l) => l.trim() === b).length;
+      return cb - ca;
+    })[0];
+  }
+  return out;
+}
+
+/* 中国银行「合并账单」解析（HTML 正文与 PDF 附件同结构，共用这两个函数）。
+ * 版式特征（实测 2026-12）：
+ *   账单信息总览/Account Summary → 到期还款日/账单日/本期人民币欠款总计...
+ *   人民币/RMB → 欠款/DEBT 10,299.50   ← 金额真正所在行
+ *   人民币交易明细/RMB Transaction Detail → 交易日/银行记账日/卡号后四位...
+ *   明细为纵向 5 行一块：交易日、记账日、卡尾、摘要、金额。
+ */
+function parseBocSummary(lines, defaultYear) {
+  const s = { amount: null, month: '', dueDate: '', statementDate: '', cardTail: '' };
+  // 金额：欠款/DEBT X.XX（HTML 与 PDF 都出现这一行）。
+  // 合并账单可能含多张卡、多个 DEBT 行，取最后一个（主卡/汇总卡，实测 2026-11 样本
+  // 有 18.40 与 192.82 两条，账单对应主卡 3305 → 192.82）。
+  for (const line of lines) {
+    // PDF 字体编码可能把「欠款/」渲染成乱码前缀（如 ¬./DEBT），只认 DEBT + 金额。
+    const m = /DEBT\s+([\d,]+\.\d{2})/.exec(line);
+    if (m) s.amount = centsToYuan(toCents(m[1]));
+  }
+  if (s.amount == null) {
+    // 零账单版：无「欠款/DEBT」行，金额在「本期应还款额」标签块后的金额行（可能为 0.00）
+    const idx = lines.findIndex((l) => /本期应还款额/.test(l));
+    if (idx >= 0) {
+      for (let i = idx + 1; i <= Math.min(lines.length - 1, idx + 8); i++) {
+        const m = /^([\d,]+\.\d{2})$/.exec(lines[i].trim());
+        if (m) { s.amount = centsToYuan(toCents(m[1])); break; }
+      }
+    }
+  }
+  // 月份优先取标题「中国银行信用卡账单(2022年06月)」
+  for (const line of lines) {
+    const m = /(\d{4})年(\d{1,2})月/.exec(line);
+    if (m) { s.month = m[1] + '-' + pad2(m[2]); s.statementDate = m[1] + '-' + pad2(m[2]) + '-01'; break; }
+  }
+  // 到期还款日/账单日：标签块后的日期序列（首个=到期日）
+  const idx = lines.findIndex((l) => /到期还款日|Due Date/.test(l));
+  const dates = [];
+  for (let i = Math.max(0, idx); i < Math.min(lines.length, idx + 16); i++) {
+    const d = firstDate(lines[i], defaultYear);
+    if (d && dates.indexOf(d) < 0) dates.push(d);
+  }
+  s.dueDate = dates[0] || '';
+  s.statementDate = dates[1] || s.statementDate;
+  if (!s.month && s.statementDate) s.month = monthOf(s.statementDate);
+  if (!s.month && s.dueDate) {
+    const d = new Date(s.dueDate);
+    if (!isNaN(d.getTime())) {
+      const prev = new Date(d.getFullYear(), d.getMonth() - 1, 1);
+      s.month = prev.getFullYear() + '-' + pad2(prev.getMonth() + 1);
+    }
+  }
+  return s;
+}
+
+function parseBocLines(lines, year) {
+  const out = [];
+  let hdr = lines.findIndex((l) => /人民币交易明细|RMB Transaction Detail/.test(l));
+  if (hdr < 0) hdr = 0;
+  let i = hdr;
+  // 明细块：交易日 / 记账日 / 卡尾 / 描述[ / 噪声(国家码/页眉) ] / 金额。
+  // 金额在块内倒数方向找「纯数字金额行」，描述取卡尾之后到金额之前的中文/商户文本。
+  const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s.trim());
+  const isMoney = (s) => /^([\d,]+\.\d{2})$/.test(s.trim());
+  while (i < lines.length) {
+    if (!isDate(lines[i])) { i++; continue; }
+    if (!isDate(lines[i + 1] || '')) { i++; continue; }
+    const dateStr = lines[i].trim();
+    // 在接下来 8 行内找卡尾、金额、描述
+    let cardTail = '', desc = '', amountLine = '', end = i + 2;
+    for (let j = i + 2; j < Math.min(lines.length, i + 9); j++) {
+      const s = String(lines[j]).trim();
+      if (!s) continue;
+      if (/^\d{4}$/.test(s) && !cardTail) { cardTail = s; continue; }
+      if (isDate(s)) break; // 下一笔开始
+      if (isMoney(s)) { amountLine = s; end = j + 1; break; }
+      if (/^(?:第\s*\d+\s*页|\d+\s*页(?:\/共.*)?|[A-Z]{2})$/.test(s)) continue; // 页码/国家码
+      if (!desc) desc = s;
+    }
+    const am = isMoney(amountLine) ? amountLine : '';
+    if (cardTail && desc && am) {
+      const cents = toCents(am);
+      if (cents != null && cents !== 0) {
+        out.push({
+          date: dateStr, amount: Math.abs(centsToYuan(cents)),
+          desc: desc.slice(0, 60), refund: cents < 0, signed: centsToYuan(cents),
+        });
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+  return out;
+}
+
+/* ---------- 银行账单模板注册表 ---------- */
+/* 每家银行在一个模板里声明四件事：发件人、版式特征、解析入口、摘要清洗规则。
+ * 解析分派与消费明细清洗都从这张表读——同一份摘要在不同银行的噪声不同
+ * （招行有 CN 国家码和 004-024 商家序号、中行有页码），只有对应模板才知道该去什么，
+ * 避免通用规则在银行间串台。新增银行只需加一条模板，不改解析/清洗骨架。
+ *
+ * 匹配条件：发件人命中 + 版式特征命中，两个都满足才用专用解析器；
+ * 否则回退通用解析，保证同一家银行的旧版/简版邮件不会落进专用分支解析出 0 条。
+ */
+const BILL_TEMPLATES = [
+  {
+    bank: '广发银行',
+    from: /cgbchina\.com\.cn/i,
+    // 文件导入没有真实发件人：用样本地址让「发件人+版式」双命中仍能走专用解析
+    sampleFrom: 'creditcard@cgbchina.com.cn',
+    // 兼容：旧版「本期账单金额」、双账户版「当期账单金额」、
+    // 以及 2024 纵向版表头「卡号末四位」独占一行（后有「本期账单金额」行）。
+    format: (body) => /卡号末四位\s*(?:本期|当期)账单金额/.test(body)
+      || (/^卡号末四位\s*$/m.test(body) && /（尊享分期账户）/.test(body)),
+    // 解析时已剥掉 (消费)/(还款) 类型标签，这里兜底去残留类型前缀与货币单位
+    clean: (s) => s.replace(/^\(?(?:消费|还款|退款|返还)\)?\s*/, '')
+      .replace(/\s+(?:人民币|美元|港币)$/, '').trim(),
+    parse: (ctx) => {
+      const sum = parseCgbSummary(ctx.lines);
+      const r = ctx.result;
+      r.amount = sum.amount;
+      r.cardTail = sum.cardTail || extractCardTail(ctx.all);
+      r.dueDate = sum.dueDate;
+      r.statementDate = sum.statementDate;
+      r.month = sum.month;
+      r.bank = '广发银行';
+      // 双账户版明细是纵向 6 行块，旧版是横向一行一笔 —— 两路都取，按 date+amount+desc 去重。
+      const txns = parseCgbLines(ctx.lines).concat(parseCgbVerticalLines(ctx.lines));
+      const seen = new Set();
+      r.txns = txns.filter((t) => {
+        const key = t.date + '|' + t.amount + '|' + t.desc;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      r.reason = r.amount == null ? '广发账单未识别到本期账单金额' : '';
+      r.ok = r.amount != null;
+    },
+  },
+  {
+    bank: '招商银行',
+    from: /cmbchina\.com/i,
+    sampleFrom: 'ccsvc@message.cmbchina.com',
+    format: (body) => (/^交易日\s*$/m.test(body) && /交易摘要/.test(body) && /卡号末四位/.test(body))
+      // 旧版（2018 年）极简账单无「交易日/交易摘要」表头，只有裸 ￥ 金额行，
+      // 也归招行专用解析，避免走通用逻辑从说明文字里误取金额。
+      // 注意：不能用「￥金额 + 年月」这种宽条件，会把普通纯文本账单误捕获。
+      // 旧版独有特征：主题带「电子账单YYYY年M月」，或正文有账单周期区间 YYYY/MM/DD-YYYY/MM/DD。
+      || /\d{4}\/\d{1,2}\/\d{1,2}\s*[-~]\s*\d{4}\/\d{1,2}\/\d{1,2}/.test(body),
+    // 招行摘要带国家码后缀（CN）与商家序号（004-024），通用清洗认不出 3-3 格式
+    clean: (s) => s.replace(/\s+[A-Z]{2}$/, '').replace(/\s+\d{3}-\d{3}$/, '').trim(),
+    parse: (ctx) => {
+      const r = ctx.result;
+      const legacy = !/^交易日\s*$/m.test(ctx.all.join('\n'));
+      // 明细日期只有 MMDD，年份取自账单月份
+      let year = ctx.defaultYear;
+      for (const line of ctx.all) {
+        // 招行新版正文：「您2022年04月信用卡账单已出， 最后还款日(Payment Due Date) 04月24日」
+        // ——「已出，」后带空格、「最后还款日」后带英文括号，旧正则要求紧连故漏匹配。
+        const m = /(\d{4})年(\d{1,2})月信用卡账单已出[，,]\s*最后还款日[^\d]*?(\d{1,2})月(\d{1,2})日/.exec(line);
+        if (m) {
+          r.month = m[1] + '-' + pad2(m[2]);
+          r.dueDate = m[1] + '-' + pad2(m[3]) + '-' + pad2(m[4]);
+          r.statementDate = '';
+          year = Number(m[1]);
+          break;
+        }
+      }
+      const cmbMeta = {};
+      if (legacy) {
+        // 旧版极简账单：主题「招商银行信用卡电子账单2018年7月」给出年月，正文无账单周期句。
+        const sm = /(\d{4})年(\d{1,2})月/.exec(ctx.result.subject || '');
+        if (sm) { r.month = sm[1] + '-' + pad2(sm[2]); year = Number(sm[1]); }
+        // 部分旧版主题无年月（「招商银行信用卡电子账单」），从正文账单周期取：
+        // 「2018/06/07-2018/07/06」——周期结束月即账单月。
+        if (!r.month) {
+          for (const line of ctx.all) {
+            const pm = /(\d{4})\/(\d{1,2})\/\d{1,2}\s*[-~]\s*\d{4}\/(\d{1,2})\/\d{1,2}/.exec(line);
+            if (pm) { r.month = pm[1] + '-' + pad2(pm[3]); year = Number(pm[1]); break; }
+          }
+        }
+        r.txns = parseCmbLines(ctx.lines, year, cmbMeta, { noHeader: true });
+        // 旧版金额：正文前几个 ￥ 值依次为本期应还/最低还款/本期应还，取第一个。
+        for (const line of ctx.all) {
+          const m = /^[￥¥]\s*([\d,]+\.\d{2})$/.exec(line.trim());
+          if (m) { r.amount = centsToYuan(toCents(m[1])); break; }
+        }
+      } else {
+        r.txns = parseCmbLines(ctx.lines, year, cmbMeta);
+      }
+      // 金额：先同行冒号，再跨行标签下一行（两种版式都存在）
+      // legacy 分支已取到金额时不再覆盖，避免说明文字里的「本期应还金额」误取值。
+      for (let i = 0; r.amount == null && i < ctx.all.length; i++) {
+        if (/本期应还金额|本期还款总额/.test(ctx.all[i])) {
+          const inline = firstStrictAmount(valueAfterLabel(ctx.all[i], '本期应还金额'))
+            || firstStrictAmount(valueAfterLabel(ctx.all[i], '本期还款总额'));
+          if (inline != null && inline > 0) { r.amount = centsToYuan(inline); break; }
+          for (let j = i + 1; j <= Math.min(ctx.all.length - 1, i + 3); j++) {
+            const c = firstStrictAmount(ctx.all[j]);
+            if (c != null && c > 0) { r.amount = centsToYuan(c); break; }
+          }
+          if (r.amount != null) break;
+        }
+      }
+      r.cardTail = extractCardTail(ctx.all) || (cmbMeta.cardTail || '');
+      r.bank = '招商银行';
+      r.reason = r.amount == null ? '招行账单未识别到本期应还金额' : '';
+      r.ok = r.amount != null;
+    },
+  },
+  {
+    bank: '中国银行',
+    // 中行账单有两个发件域名：bill@boc.cn 与 PersonalService@bank-of-china.com
+    from: /boc\.cn|bankofchina|bank-of-china/i,
+    sampleFrom: 'bill@boc.cn',
+    // 合并账单 HTML 版：有「欠款/DEBT」与「人民币交易明细」，走专用解析；
+    // 其余（含 PDF 附件场景）保持 format=true，仅贡献清洗规则，由 parseBillPdf 处理。
+    // 合并账单有两种金额落点：「欠款/DEBT X.XX」或「本期应还款额」块后的金额（可能为 0.00）。
+    format: (body) => /人民币交易明细|RMB Transaction Detail/.test(body)
+      && (/DEBT/.test(body) || /本期应还款额/.test(body)),
+    parse: (ctx) => {
+      const r = ctx.result;
+      const s = parseBocSummary(ctx.all, ctx.defaultYear);
+      r.amount = s.amount;
+      r.month = s.month;
+      r.dueDate = s.dueDate;
+      r.statementDate = s.statementDate;
+      r.cardTail = s.cardTail || extractCardTail(ctx.all);
+      r.txns = parseBocLines(ctx.lines, r.month ? Number(r.month.slice(0, 4)) : ctx.defaultYear);
+      r.bank = '中国银行';
+      r.reason = r.amount == null ? '中行账单未识别到欠款金额' : '';
+      r.ok = r.amount != null;
+    },
+    // 中行 PDF 明细可能残留页码，通用规则已覆盖，这里去掉交易地金额残留
+    clean: (s) => s.replace(/\s+\d+\s*(?:\/\s*共?\s*\d+\s*页?|页(?:\s*\/\s*共?\s*\d+\s*页?)?)$/, '').trim(),
+  },
+];
+
+/* 按发件人 + 版式特征匹配模板；未命中专用模板时返回 null，走通用解析 */
+function matchBillTemplate(mail, bodyText) {
+  const from = String((mail && mail.from) || '');
+  for (const t of BILL_TEMPLATES) {
+    if (t.from && t.from.test(from) && t.format(bodyText)) return t;
+  }
+  return null;
+}
+
+/* 按银行取模板的专属清洗规则；未注册银行返回恒等清洗 */
+function cleanerForBank(bank) {
+  const t = BILL_TEMPLATES.find((x) => x.bank === bank);
+  return t && t.clean ? t.clean : (s) => s;
+}
+
+/* 文件导入没有真实发件人，取模板样本地址构造虚拟 mail，
+ * 让「发件人 + 版式」双命中规则在上传场景依然生效；未注册银行返回空串走通用解析。 */
+function bankSampleFrom(bank) {
+  const t = BILL_TEMPLATES.find((x) => x.bank === bank && x.sampleFrom);
+  return t ? t.sampleFrom : '';
+}
+
 /* ---------- 主解析入口 ---------- */
 
 /* 解析一封账单邮件。
@@ -261,6 +747,15 @@ function parseBillMail(mail, opts) {
   };
 
   if (!all.length) { result.reason = '邮件正文为空'; return result; }
+
+  // 按模板分派：发件人 + 版式特征双命中才走专用解析器，否则回退通用逻辑。
+  // 模板定义在 BILL_TEMPLATES，新增银行只需加一条模板，不改这里。
+  const bodyText = all.join('\n');
+  const tpl = matchBillTemplate(mail, bodyText);
+  if (tpl && tpl.parse) {
+    tpl.parse({ lines, all, result, defaultYear });
+    return result;
+  }
 
   // ① 金额
   for (const rule of AMOUNT_RULES) {
@@ -292,12 +787,9 @@ function parseBillMail(mail, opts) {
     }
   }
 
-  // ③ 卡号尾号
+  // ③ 卡号尾号（排除还款储蓄账户里的掩码尾号）
   const joined = all.join('\n');
-  for (const re of CARD_TAIL_RULES) {
-    const m = re.exec(joined);
-    if (m) { result.cardTail = m[1]; break; }
-  }
+  result.cardTail = extractCardTail(all);
 
   // ④ 账单月份：优先用出账日推导；无出账日则用到期还款日所在月的上一月
   if (result.statementDate) {
@@ -344,7 +836,7 @@ const BANK_HINTS = [
   { bank: '农业银行', re: /abchina|abc\.com/i },
   { bank: '中国工商银行', re: /icbc/i },
   { bank: '中国建设银行', re: /ccb\.com|ccbchina/i },
-  { bank: '中国银行', re: /boc\.cn|bankofchina/i },
+  { bank: '中国银行', re: /boc\.cn|bankofchina|bank-of-china/i },
   { bank: '中信银行', re: /citicbank|citic/i },
   { bank: '浦发银行', re: /spdb\.com|spdb/i },
   { bank: '兴业银行', re: /cib\.com\.cn|cibbank/i },
@@ -368,8 +860,209 @@ function guessBank(mail, body) {
   return '';
 }
 
+/* ---------- PDF 附件账单解析 ---------- */
+
+const pdftext = require('./pdftext');
+
+/* 严格金额：先剔除日期，避免把 "2026-12-13" 里的 2026 当成金额。
+ * 优先匹配两位小数（账单金额的标准写法），避免整数金额误取年份。 */
+function firstStrictAmount(text) {
+  if (!text) return null;
+  const t = String(text)
+    .replace(/\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?/g, ' ')
+    .replace(/\d{1,2}\s*月\s*\d{1,2}\s*日/g, ' ');
+  const m = /[￥$€£¥]?\s*(\d{1,3}(?:,\d{3})+|\d+)\.\d{2}\s*[元圆]?/.exec(t)
+    || /[￥$€£¥]\s*(\d{1,3}(?:,\d{3})+|\d+)\s*[元圆]?/.exec(t);
+  if (!m) return null;
+  return toCents(m[0]);
+}
+
+/* 跨行取值：PDF 版式里标签与值常分行（「到期还款日」独占一行，下一行才是日期）。
+ * 从标签行往后最多 lookahead 行，用 extractor 取第一个有效值。 */
+function valueFromLines(lines, label, lookahead, extractor) {
+  const idx = lines.findIndex((l) => l.indexOf(label) >= 0);
+  if (idx < 0) return null;
+  for (let i = idx; i <= Math.min(lines.length - 1, idx + lookahead); i++) {
+    const v = extractor(lines[i]);
+    if (v) return v;
+  }
+  return null;
+}
+
+/* PDF 明细聚合：中行账单把交易日/记账日/卡尾/摘要/金额拆成多行，
+ * 以交易日为界把连续行聚成一条记录。金额取该记录里最后一个严格金额。 */
+function parsePdfTxns(lines) {
+  const out = [];
+  let cur = null;
+  // 账单汇总区也有 YYYY-MM-DD（账单日/还款日），必须从明细表头之后才开始聚合，
+  // 否则会把汇总区误当成一笔交易。
+  const hdr = lines.findIndex((l) => /^(交易日|Transaction Date)\b/.test(l.trim()));
+  const start = hdr >= 0 ? hdr : 0;
+  const flush = () => {
+    if (!cur) return;
+    const parts = cur.parts.slice();
+    let amount = null;
+    let moneyIdx = -1;
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const c = firstStrictAmount(parts[i]);
+      if (c != null) { amount = Math.abs(centsToYuan(c)); moneyIdx = i; break; }
+    }
+    if (amount != null && moneyIdx >= 0) parts.splice(moneyIdx, 1);
+    const desc = parts.join(' ').replace(/\s+/g, ' ').trim();
+    // 「银联转账（云闪付）」等是存入/还款，不是消费，标记 refund 让调用方跳过
+    if (amount != null && desc) {
+      const refund = /转账|还款|存入|退款|返还|冲正/.test(desc);
+      out.push({ date: cur.date, amount, desc: desc.slice(0, 60), refund, signed: refund ? amount : -amount });
+    }
+    cur = null;
+  };
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i];
+    const d = /^(\d{4}-\d{2}-\d{2})\s*$/.exec(line);
+    if (d) { flush(); cur = { date: d[1], parts: [] }; continue; }
+    if (!cur) continue;
+    if (/^\d{4}$/.test(line.trim())) continue; // 卡号后四位
+    if (/^\d+\s*页$/.test(line.trim())) continue; // 页脚
+    cur.parts.push(line);
+  }
+  flush();
+  return out;
+}
+
+/* 清洗邮件解析出的消费明细，供「消费记录」页统一呈现。
+ *
+ * 为什么要单独清洗：账单原文来自 PDF/HTML，摘要里常混入卡尾号、金额残留、
+ * 页码、空白等噪声；直接写进消费记录会让备注脏、渠道/分类全是「其他」，
+ * 用户看到的和银行 App 里的对不上。这里只做**无歧义**的归一化，
+ * 推断不了就保留「其他」，不猜错（宁可粗略，不可错配）。
+ *
+ * 入参 t：{date, amount, desc, refund, signed}
+ * 返回 {date, amount, note, channel, category, source:'mail'}，保持原字段不丢失。
+ */
+const CATEGORY_HINTS = [
+  ['餐饮', /餐饮|餐厅|饭店|快餐|咖啡|奶茶|美团|饿了么|外卖|小吃|食堂/],
+  ['超市', /超市|商场|便利店|永辉|华润万家|沃尔玛|山姆|盒马|屈臣氏/],
+  ['加油', /加油|石油|石化|油站|充电/],
+  ['交通', /打车|地铁|公交|高铁|铁路|航空|机票|滴滴|出行|停车|过路费/],
+  ['购物', /购物|电商|淘宝|京东|拼多多|服饰|鞋|数码|家电|Amazon/],
+  ['旅行', /酒店|旅行|旅游|民宿|景区|签证/],
+  ['娱乐', /电影|影院|游戏|KTV|娱乐|视频会员|音乐/],
+  ['医疗', /医院|药店|医疗|挂号|体检|诊所/],
+  ['教育', /学校|学费|培训|教育|考试|书店/],
+];
+const CHANNEL_HINTS = [
+  ['云闪付线上', /云闪付.*线上|线上.*云闪付/],
+  ['云闪付线下', /云闪付.*线下|线下.*云闪付|银联二维码/],
+  ['微信支付', /微信支付|微信/],
+  ['支付宝支付', /支付宝/],
+  ['京东支付', /京东支付|京东白条/],
+  ['美团支付', /美团支付/],
+  ['POS机刷卡', /POS|刷卡|消费回单/],
+];
+
+function cleanMailTxn(t, bank) {
+  // 先按银行模板做专属清洗（如招行去 CN 国家码与商家序号），再走通用去噪。
+  // 顺序很重要：专属规则处理银行特有的噪声形态，通用规则处理各银行共有的卡尾/页码。
+  const raw = cleanerForBank(String(bank || ''))(String((t && t.desc) || '').trim());
+  // 去噪：连续空白折叠、去掉卡尾号残留（4 位以上纯数字）、去掉页码/页脚
+  let note = raw
+    .replace(/\s+/g, ' ')
+    // 卡号残留：完整卡号（4 位一组）或掩码尾号（**** 3305 / **** **** 3305）
+    .replace(/(?:\*\s*\*\s*\*\s*\*\s*)+\d{4}(?=\s|$)/g, '')
+    .replace(/(?:^|\s)\d{4}(?:\s\d{4}){1,3}(?=\s|$)/g, '')
+    .replace(/(?:^|\s)第?\s*\d+\s*页(?:\/共?\s*\d+\s*页?)?(?=\s|$)/g, '')
+    .replace(/(?:^|\s)\d+\s*页(?=\s|$)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let channel = '其他';
+  let category = '其他';
+  for (const [name, re] of CHANNEL_HINTS) { if (re.test(raw)) { channel = name; break; } }
+  for (const [name, re] of CATEGORY_HINTS) { if (re.test(raw)) { category = name; break; } }
+  return {
+    date: String((t && t.date) || ''),
+    amount: Math.abs(Number((t && t.amount) || 0)),
+    note: note.slice(0, 60),
+    channel, category,
+    source: 'mail',
+    refund: !!(t && t.refund),
+  };
+}
+
+/* 解析 PDF 附件账单。
+ * buf: PDF 字节；opts.mail: 原邮件，用于推断银行（发件人/主题）。
+ * 返回结构与 parseBillMail 一致，source 标记为 'pdf'。 */
+function parseBillPdf(buf, opts) {
+  const o = opts || {};
+  const mail = o.mail || {};
+  const defaultYear = o.defaultYear || new Date().getFullYear();
+  const lines = pdftext.extractLines(buf);
+  const result = {
+    ok: false, amount: null, month: '', statementDate: '', dueDate: '',
+    cardTail: '', txns: [], bank: '', subject: String(mail.subject || ''),
+    reason: '', source: 'pdf',
+  };
+  if (!lines.length) { result.reason = 'PDF 无可提取文字（可能是扫描版）'; return result; }
+
+  const joined = lines.join('\n');
+  // 中行合并账单 PDF：金额在「欠款/DEBT X.XX」，明细是纵向 5 行块，
+  // 与 HTML 正文同结构 —— 共用 parseBocSummary/parseBocLines。
+  if (lines.some((l) => /DEBT/.test(l))) {
+    const s = parseBocSummary(lines, defaultYear);
+    result.amount = s.amount;
+    result.month = s.month;
+    result.dueDate = s.dueDate;
+    result.statementDate = s.statementDate;
+    result.cardTail = s.cardTail || extractCardTail(lines);
+    result.bank = '中国银行';
+    result.txns = parseBocLines(lines, s.month ? Number(s.month.slice(0, 4)) : defaultYear);
+    if (result.amount == null) {
+      result.reason = 'PDF 中未识别到中行欠款金额';
+      return result;
+    }
+    result.ok = true;
+    return result;
+  }
+  const rawAmount = valueFromLines(lines, '本期人民币欠款总计', 10, firstStrictAmount)
+    || valueFromLines(lines, '本期应还', 10, firstStrictAmount)
+    || valueFromLines(lines, '账单金额', 10, firstStrictAmount);
+  // firstStrictAmount 返回「分」，对外必须与 parseBillMail 一致返回「元」
+  result.amount = rawAmount != null ? centsToYuan(rawAmount) : null;
+
+  // 到期还款日与账单日的值在标签块之后按固定顺序排列：第 1 个日期给还款日，第 2 个给出账日。
+  // 若分别各自「往后找第一个日期」，账单日会错拿到还款日的值。
+  const dateIdx = lines.findIndex((l) => l.indexOf('到期还款日') >= 0);
+  const dates = [];
+  for (let i = Math.max(0, dateIdx); i < Math.min(lines.length, dateIdx + 14); i++) {
+    const d = firstDate(lines[i], defaultYear);
+    if (d && dates.indexOf(d) < 0) dates.push(d);
+  }
+  result.dueDate = dates[0] || '';
+  result.statementDate = dates[1] || '';
+
+  // 卡尾同样排除还款储蓄账户语境（与 parseBillMail 共用规则）
+  result.cardTail = extractCardTail(lines);
+  if (result.statementDate) {
+    result.month = monthOf(result.statementDate);
+  } else if (result.dueDate) {
+    const d = new Date(result.dueDate);
+    if (!isNaN(d.getTime())) {
+      const prev = new Date(d.getFullYear(), d.getMonth() - 1, 1);
+      result.month = prev.getFullYear() + '-' + pad2(prev.getMonth() + 1);
+    }
+  }
+  result.bank = guessBank(mail, joined);
+  result.txns = parsePdfTxns(lines);
+
+  if (result.amount == null) { result.reason = 'PDF 中未识别到账单金额（需补充标签规则）'; return result; }
+  result.ok = true;
+  return result;
+}
+
 module.exports = {
-  parseBillMail, htmlToLines, textToLines, toCents, centsToYuan, toDateStr,
+  parseBillMail, parseBillPdf, htmlToLines, textToLines, toCents, centsToYuan, toDateStr,
   parseTxnLine, isTxnLine, guessBank, valueAfterLabel, firstAmount, firstDate,
+  firstStrictAmount, parsePdfTxns, cleanMailTxn, extractCardTail,
+  parseCgbLines, parseCgbSummary, parseCmbLines,
+  BILL_TEMPLATES, matchBillTemplate, cleanerForBank, bankSampleFrom,
   AMOUNT_RULES, DATE_RULES, CARD_TAIL_RULES, BANK_HINTS,
 };

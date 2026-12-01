@@ -769,31 +769,48 @@ async function main() {
   }
 
   console.log();
-  console.log('=== 5.16 数据文件类型安全与损坏隔离（R7 回归）===');
+  console.log('=== 5.16 数据类型安全与损坏隔离（SQLite / R7 回归）===');
   fs.rmSync('.notify-test-dataA', { recursive: true, force: true });
   {
     const dirA = '.notify-test-dataA';
     fs.mkdirSync(dirA, { recursive: true });
-    // R7-1：合法 JSON 但类型不对（对象/标量）→ 不抛错，回退为空数组/默认对象
-    fs.writeFileSync(dirA + '/billGroups.json', '{"a":1}');
-    fs.writeFileSync(dirA + '/mycards.json', 'null');
-    fs.writeFileSync(dirA + '/settings.json', '[1,2]');
+    const { DatabaseSync } = require('node:sqlite');
+    const dbFile = require('path').join(dirA, 'cc-manager.db');
+    // 直接往 SQLite 写坏数据（绕过 Store.write 的序列化），验证读侧防护
+    const setupDb = new DatabaseSync(dbFile);
+    setupDb.exec('CREATE TABLE IF NOT EXISTS kv (name TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    const up = setupDb.prepare('INSERT INTO kv(name, value) VALUES(?, ?)');
+    up.run('billGroups', '{"a":1}');
+    up.run('mycards', 'null');
+    up.run('settings', '[1,2]');
+    setupDb.close();
+
     const sA = new Store(dirA);
-    check('对象型数组文件 → readArray 返回 []', Array.isArray(sA.readArray('billGroups')) && sA.readArray('billGroups').length === 0, JSON.stringify(sA.readArray('billGroups')));
-    check('null 型数组文件 → readArray 返回 []', Array.isArray(sA.readArray('mycards')), JSON.stringify(sA.readArray('mycards')));
-    check('数组型配置对象 → readObject 回退默认', JSON.stringify(sA.readObject('settings', {})) === '{}', JSON.stringify(sA.readObject('settings', {})));
-    // 数组类文件（billGroups/mycards）类型不符会隔离并告警；配置类（settings）只回退不隔离（配置可重建）
+    // R7-1：合法 JSON 但类型不对（对象/标量）→ 不抛错，回退为空数组/默认对象
+    check('对象型数组 → readArray 返回 []', Array.isArray(sA.readArray('billGroups')) && sA.readArray('billGroups').length === 0, JSON.stringify(sA.readArray('billGroups')));
+    check('null 型数组 → readArray 返回 []', Array.isArray(sA.readArray('mycards')), JSON.stringify(sA.readArray('mycards')));
+    check('数组型配置 → readObject 回退默认', JSON.stringify(sA.readObject('settings', {})) === '{}', JSON.stringify(sA.readObject('settings', {})));
+    // 数组类数据集类型不符会隔离并告警；配置类只回退不隔离（可重建）
     check('数组类类型异常会累计告警', sA.warnings.length >= 2, JSON.stringify(sA.warnings));
-    check('配置类类型异常不隔离文件（可重建）', fs.existsSync(dirA + '/settings.json') && JSON.stringify(sA.readObject('settings', {})) === '{}', JSON.stringify(fs.readdirSync(dirA)));
-    // R7-2：语法损坏的 JSON → 隔离为 .bad-* 而非静默回退（防后续写入永久覆盖）
-    fs.writeFileSync(dirA + '/cards.json', '{ 坏掉的 JSON ');
+    const checkDb = new DatabaseSync(dbFile);
+    check('配置类类型异常不隔离（kv 行仍在）', !!checkDb.prepare('SELECT 1 FROM kv WHERE name=?').get('settings'), 'kv 无 settings');
+    checkDb.close();
+
+    // R7-2：语法损坏的 JSON → 移入 kv_bad 隔离表，而非静默回退（防后续写入永久覆盖）
+    const badDb = new DatabaseSync(dbFile);
+    badDb.prepare('INSERT INTO kv(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value').run('cards', '{ 坏掉的 JSON ');
+    badDb.close();
     const sB = new Store(dirA);
     const arr = sB.readArray('cards');
-    const isolated = fs.readdirSync(dirA).filter((f) => f.startsWith('cards.json.bad-'));
+    const verify = new DatabaseSync(dbFile);
+    const badCount = verify.prepare('SELECT COUNT(*) n FROM kv_bad WHERE name=?').get('cards').n;
+    const kvLeft = !!verify.prepare('SELECT 1 FROM kv WHERE name=?').get('cards');
+    verify.close();
     check('语法损坏 → 回退空数组且不抛错', Array.isArray(arr) && arr.length === 0, JSON.stringify(arr));
-    check('语法损坏 → 原文件被隔离为 .bad-*', isolated.length === 1, JSON.stringify(fs.readdirSync(dirA)));
-    check('隔离后原文件名已被移走', !fs.existsSync(dirA + '/cards.json'));
-    check('隔离会记录告警', sB.warnings.some((w) => /cards\.json/.test(w)), JSON.stringify(sB.warnings));
+    check('语法损坏 → 移入 kv_bad 隔离表', badCount === 1, String(badCount));
+    check('隔离后 kv 原行已删除', !kvLeft, 'kv 仍有 cards');
+    check('隔离会记录告警', sB.warnings.some((w) => /cards/.test(w)), JSON.stringify(sB.warnings));
+    sA.close(); sB.close();
     fs.rmSync(dirA, { recursive: true, force: true });
   }
 

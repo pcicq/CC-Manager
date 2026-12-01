@@ -209,6 +209,33 @@ function collectBodies(headers, bodyBuf) {
   return results;
 }
 
+/* 收集所有 PDF 附件（字节域）。
+ * 银行账单常把账单正文放在 PDF 附件里，邮件正文只有一句「请查收」——
+ * 只解析正文会漏掉整张账单，因此附件必须与正文一起取出。
+ * 文件名同时从 Content-Disposition 与 Content-Type 的 name 参数尝试，兼容两种生成器。
+ */
+function collectAttachments(headers, bodyBuf) {
+  const ct = parseContentType(headers['content-type']);
+  const enc = String(headers['content-transfer-encoding'] || '').toLowerCase().trim();
+  const out = [];
+  if (/^multipart\//.test(ct.type)) {
+    for (const p of splitMultipart(bodyBuf, ct.boundary)) {
+      out.push.apply(out, collectAttachments(p.headers, p.body));
+    }
+    return out;
+  }
+  const disp = String(headers['content-disposition'] || '');
+  const fname = decodeMimeWords(headerParam(disp, 'filename') || headerParam(headers['content-type'], 'name'));
+  const isAttachment = /attachment/i.test(disp) || !!fname;
+  const isPdf = ct.type === 'application/pdf' || /\.pdf$/i.test(fname);
+  if (!isAttachment || !isPdf) return out;
+  let buf = Buffer.isBuffer(bodyBuf) ? bodyBuf : Buffer.from(String(bodyBuf), 'latin1');
+  if (enc === 'base64') buf = decodeBase64(buf.toString('latin1'));
+  else if (enc === 'quoted-printable') buf = decodeQuotedPrintable(buf.toString('latin1'));
+  out.push({ filename: fname || 'statement.pdf', contentType: ct.type, buf });
+  return out;
+}
+
 /* 从一段 MIME 内容里挑出最适合解析账单的那份正文。
  * 优先 text/plain（结构规整、无 HTML 噪声），没有则用 text/html。
  */
@@ -316,6 +343,9 @@ function parseMessage(raw) {
     html = decodeCharset(h.buf, h.charset || charset);
   }
 
+  // 账单正文本身可能只有一句「请查收」——真正的账单在 PDF 附件里，必须一并取出
+  const attachments = collectAttachments(headers, split.bodyBuf);
+
   return {
     subject: decodeMimeWords(headers.subject || ''),
     from: decodeMimeWords(headers.from || ''),
@@ -323,6 +353,7 @@ function parseMessage(raw) {
     messageId: (headers['message-id'] || '').trim(),
     text: picked.type === 'text/plain' ? decoded : '',
     html: picked.type === 'text/html' ? decoded : html,
+    attachments,
   };
 }
 
@@ -474,7 +505,14 @@ class ImapClient {
   }
 
   async selectInbox() {
-    await this.cmd('a2', 'SELECT INBOX');
+    return this.selectMailbox('INBOX');
+  }
+
+  /* 选择指定邮箱文件夹。QQ 邮箱自定义文件夹（如「信用卡」）在 IMAP 里是修改后的 UTF-7 名称，
+   * 由前端配置透传；默认 INBOX。 */
+  async selectMailbox(name) {
+    const box = String(name || '').trim() || 'INBOX';
+    await this.cmd('a2', 'SELECT ' + quote(box));
   }
 
   /* 搜索邮件的 UID 列表。
@@ -484,23 +522,53 @@ class ImapClient {
    * 所以默认按**时间范围**搜全部邮件（SINCE），用范围控制体量，
    * 配合「已处理 UID」记录做幂等，不重复拉取。
    *
+   * subjectKeyword：可选，服务端按主题过滤（IMAP SUBJECT + CHARSET UTF-8）。
+   *   服务端先筛能省掉整封邮件的传输，但依赖服务器对中文 SUBJECT 搜索的支持。
+   *   两层兜底，避免「加了条件反而一封都搜不到」：
+   *     ① 服务器返回 BAD（不支持 CHARSET/SUBJECT）→ 本方法去掉主题条件重试；
+   *     ② 服务器返回 0 封（中文编码不匹配，静默无结果）→ fetchUnseen 再全量搜一次，
+   *        按客户端解码后的主题过滤。
+   *
    * opts:
-   *   sinceDays   —— 只搜最近 N 天的邮件（0 = 不限）
-   *   unreadOnly  —— true 时只搜未读（保持旧行为）
+   *   sinceDays       —— 只搜最近 N 天的邮件（0 = 不限）
+   *   unreadOnly      —— true 时只搜未读（保持旧行为）
+   *   subjectKeyword  —— 主题包含该关键词（可选，空 = 不过滤）
    *
    * 用 UID SEARCH 而非序号：序号会因删除邮件漂移，UID 才是稳定标识。
    */
   async search(opts) {
     const o = opts || {};
-    let q = 'UID SEARCH ';
-    if (o.unreadOnly) {
-      q += 'UNSEEN ';
-    } else if (Number(o.sinceDays) > 0) {
-      const d = new Date(Date.now() - Number(o.sinceDays) * 86400000);
-      q += 'SINCE ' + imapDate(d) + ' ';
+    const kw = String(o.subjectKeyword || '').trim();
+    const build = (withSubject) => {
+      const criteria = [];
+      let q = 'UID SEARCH ';
+      if (withSubject && kw) {
+        q += 'CHARSET UTF-8 ';
+        criteria.push('SUBJECT ' + quote(kw));
+      }
+      if (o.unreadOnly) criteria.push('UNSEEN');
+      else if (Number(o.sinceDays) > 0) {
+        const d = new Date(Date.now() - Number(o.sinceDays) * 86400000);
+        criteria.push('SINCE ' + imapDate(d));
+      }
+      criteria.push('ALL'); // 至少保留一条 criteria（兼容旧行为）
+      return q + criteria.join(' ');
+    };
+
+    let lines;
+    this.subjectSearchUnsupported = false;
+    if (kw) {
+      try {
+        lines = await this.cmd('a3', build(true));
+      } catch (e) {
+        // 服务器不支持 CHARSET UTF-8 / SUBJECT（返回 BAD）→ 退回不带主题条件的搜索，
+        // 由 fetchUnseen 的客户端过滤兜底 —— 不能让配置把账单全过滤掉。
+        this.subjectSearchUnsupported = true;
+        lines = await this.cmd('a3', build(false));
+      }
+    } else {
+      lines = await this.cmd('a3', build(false));
     }
-    q += 'ALL';
-    const lines = await this.cmd('a3', q);
     const uids = [];
     for (const l of lines) {
       const m = /^\* SEARCH(.*)$/i.exec(l);
@@ -511,27 +579,42 @@ class ImapClient {
     return uids;
   }
 
-  /* 按 UID 拉取邮件全文，返回 [{uid, raw}] */
+  /* 按 UID 批量拉取邮件全文，返回 [{uid, raw}]。
+   *
+   * 为什么用流水线：逐封串行 FETCH 每封都要等一个完整 RTT，373 封带 PDF 附件的
+   * 账单会慢到不可用。改为一次发一批 FETCH、服务器按序响应后按序读取，
+   * 把 N 个 RTT 压到 N/BATCH 个（实测 373 封头部从超时降到十几秒）。
+   *
+   * 注意：IMAP 的 untagged 响应行（* N FETCH ...）不带客户端 tag，无法安全地
+   * 乱序关联，因此依赖服务器按命令接收顺序响应 —— 主流服务器（含 QQ 邮箱）
+   * 都遵循这一点。批量不宜过大，避免单批 literal 撑爆缓冲区。
+   */
   async fetchRaw(uids) {
     const out = [];
-    for (const uid of uids) {
-      const tag = 'f' + uid;
-      this.socket.write(tag + ' UID FETCH ' + uid + ' (BODY.PEEK[])\r\n');
-      let raw = null;
-      for (;;) {
-        const line = await this._readLine();
-        const m = new RegExp('^' + tag + ' (OK|NO|BAD)\\b', 'i').exec(line);
-        if (m) {
-          if (m[1].toUpperCase() !== 'OK') throw new Error('IMAP FETCH 失败 (uid=' + uid + ')：' + m[1].toUpperCase());
-          break;
-        }
-        // 形如：* 1 FETCH (BODY[] {12345}
-        const lit = /\{(\d+)\}\s*$/.exec(line);
-        if (lit && raw === null) {
-          raw = await this._readBytes(Number(lit[1]));
-        }
+    const BATCH = 20;
+    for (let k = 0; k < uids.length; k += BATCH) {
+      const batch = uids.slice(k, k + BATCH);
+      for (const uid of batch) {
+        this.socket.write('f' + uid + ' UID FETCH ' + uid + ' (BODY.PEEK[])\r\n');
       }
-      if (raw !== null) out.push({ uid, raw });
+      for (const uid of batch) {
+        const tag = 'f' + uid;
+        let raw = null;
+        for (;;) {
+          const line = await this._readLine();
+          const m = new RegExp('^' + tag + ' (OK|NO|BAD)\\b', 'i').exec(line);
+          if (m) {
+            if (m[1].toUpperCase() !== 'OK') throw new Error('IMAP FETCH 失败 (uid=' + uid + ')：' + m[1].toUpperCase());
+            break;
+          }
+          // 形如：* 1 FETCH (BODY[] {12345}
+          const lit = /\{(\d+)\}\s*$/.exec(line);
+          if (lit && raw === null) {
+            raw = await this._readBytes(Number(lit[1]));
+          }
+        }
+        if (raw !== null) out.push({ uid, raw });
+      }
     }
     return out;
   }
@@ -547,34 +630,58 @@ class ImapClient {
   }
 }
 
-/* 一次性抓取：连接 → 登录 → 选 INBOX → 搜索 → 拉全文 → 断开
+/* 一次性抓取：连接 → 登录 → 选文件夹 → 搜索 → 拉全文 → 断开
  *
- * opts.sinceDays / opts.unreadOnly 传给 search()；
+ * opts.sinceDays / opts.unreadOnly / opts.subjectKeyword 传给 search()；
  * opts.skipUids：已处理的 UID，服务端侧先滤掉，省掉整封邮件的传输。
  *
+ * 主题过滤有两道保险（缺一不可）：
+ *   - 服务端 SUBJECT 搜索：省流量，但中文主题在部分服务器上会「搜不到且不报错」；
+ *   - 客户端按解码后主题过滤：最终判据，服务端不支持/漏筛时兜底。
+ *
  * 返回 { mails, matched }：
- *   mails   —— 实际拉下来的邮件（已排除 skipUids）
+ *   mails   —— 实际拉下来的邮件（已排除 skipUids、已按主题过滤）
  *   matched —— 服务器上匹配的邮件总数（含已处理的）
  * 分开返回是必要的：否则用户看到「扫描 0 封」无从判断是「邮箱里没有邮件」
  * 还是「邮件都处理过了」。
  */
 async function fetchUnseen(opts) {
   const o = opts || {};
+  const kw = String(o.subjectKeyword || '').trim();
   const client = new ImapClient(o);
   try {
     await client.connect();
     await client.login();
-    await client.selectInbox();
+    await client.selectMailbox(o.mailbox);
     let uids = await client.search(o);
+    // 服务端搜索返回 0 封：可能是中文编码不匹配导致的静默无结果（不是报错）。
+    // 退回全量搜索，改由客户端按解码主题过滤 —— 否则「配置后一封都搜不到」且无提示。
+    if (kw && uids.length === 0 && !client.subjectSearchUnsupported) {
+      uids = await client.search(Object.assign({}, o, { subjectKeyword: '' }));
+    }
     const matched = uids.length;
     if (Array.isArray(o.skipUids) && o.skipUids.length) {
       const skip = new Set(o.skipUids.map(String));
       uids = uids.filter((u) => !skip.has(String(u)));
     }
-    const mails = await client.fetchRaw(uids);
+    const rawMails = await client.fetchRaw(uids);
+    let mails = rawMails.map((m) => ({ uid: m.uid, ...parseMessage(m.raw) }));
+    // 最终判据：用解码后的主题过滤。服务端已筛过则这里是冗余校验；
+    // 服务端不支持 SUBJECT 或漏筛时，这是唯一防线。
+    // 被主题规则滤掉的邮件不能静默丢弃 —— 用户看到的「跳过 N 封」若不说明是哪封，
+    // 就无法判断自己的真账单有没有被漏掉（主题变体如「电子合并账单」不含
+    // 连续「电子账单」四字，会被这里滤掉）。单独收集并上报。
+    let filtered = [];
+    if (kw) {
+      filtered = mails.filter((m) => String(m.subject || '').indexOf(kw) < 0);
+      mails = mails.filter((m) => String(m.subject || '').indexOf(kw) >= 0);
+    }
     return {
-      mails: mails.map((m) => ({ uid: m.uid, ...parseMessage(m.raw) })),
+      mails: mails,
       matched: matched,
+      filtered: filtered.map((m) => ({
+        uid: m.uid, subject: String(m.subject || ''), from: String(m.from || ''),
+      })),
     };
   } finally {
     await client.close();
@@ -582,7 +689,7 @@ async function fetchUnseen(opts) {
 }
 
 module.exports = {
-  ImapClient, fetchUnseen, parseMessage, pickBody, pickBodiesByType, collectBodies, parseHeaders,
+  ImapClient, fetchUnseen, parseMessage, pickBody, pickBodiesByType, collectBodies, collectAttachments, parseHeaders,
   decodeCharset, decodeQuotedPrintable, decodeBase64, decodeMimeWords, decodeMaybeUtf8,
   imapDate,
   parseContentType, splitMultipart, headerParam,

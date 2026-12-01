@@ -61,13 +61,13 @@ function seedMyCard(store) {
 }
 
 (async () => {
-  console.log('=== ① 主题不含特征、正文是账单 → 应识别并导入 ===');
+  console.log('=== ① 主题含「电子账单」→ 应识别并导入 ===');
   {
     const dir = makeDir();
     const store = new Store(dir);
     seedMyCard(store);
     const srv = await startServer({
-      inbox: [{ uid: 701, raw: mail('【重要】您有一笔待处理事项请查看', BILL_BODY) }],
+      inbox: [{ uid: 701, raw: mail('招商银行电子账单', BILL_BODY) }],
     });
     const orig = imapModule.fetchUnseen;
     imapModule.fetchUnseen = (o) => orig(Object.assign({}, o, { ca: srv.ca }));
@@ -91,7 +91,7 @@ function seedMyCard(store) {
   }
 
   console.log('');
-  console.log('=== ② 完全不含特征 → 跳过，但主题要可见 ===');
+  console.log('=== ② 主题不含「电子账单」→ 跳过，但主题要可见 ===');
   {
     const dir = makeDir();
     const store = new Store(dir);

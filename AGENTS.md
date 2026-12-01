@@ -1,0 +1,61 @@
+# AGENTS.md
+
+## Project Summary
+CC-Manager 是信用卡管理工具（Docker 版）：卡种数据库 + 我的持卡 + 消费/权益记录 + 年费到期提醒，并能从 QQ 邮箱同步信用卡账单邮件到账单流水与消费记录。
+
+## Tech Stack
+- Node.js >= 24，原生 `http` 模块，**零 npm 依赖**
+- 业务数据落 `data/cc-manager.db`（Node 内置 `node:sqlite`，KV 表）；邮箱配置/同步状态仍为独立 JSON 文件；IMAP4 客户端、MIME 解码、PDF 文本提取均为手写实现
+- 容器基于 `node:24-alpine`，单阶段构建，无 `node_modules`
+
+## Repository Layout
+- `server/`：后端。`index.js` 入口、`routes.js` 路由、`db.js` SQLite 存储（KV 表 + 隔离表）、`imap.js` 邮件抓取、`mailbill.js` 账单解析、`mailimport.js` 同步链路、`pdftext.js` PDF 文本提取
+- `public/`：前端单页（`index.html` / `app.js` / `style.css`）
+- `tools/`：可直接运行的测试与运维脚本（`node tools/xxx-test.js`）
+- `test/`：端到端冒烟脚本
+- `data/`：运行时数据（`cc-manager.db` 业务库、`imapConfig.json` 授权码、`mailState.json` 同步状态），不入 Git
+- `template/`、`dist/`：模板与构建产物
+
+## Commands
+- `npm start`：启动服务（等价 `node server/index.js`）
+- `node tools/mailbill-test.js`：账单解析单测
+- `node tools/imap-test.js`：IMAP 客户端测试（本地模拟服务器）
+- `node tools/mailimport-test.js`：同步链路测试（含 dryRun/幂等）
+- `node tools/billimport-test.js`：账单文件导入测试（TXT/EML/PDF、dryRun、幂等、`source=file`）
+- `node tools/mailread-test.js` / `mailunrecognized-test.js`：邮件解析与未识别扫描
+- 其他 `node tools/*-test.js` 按文件名运行
+
+## Working Rules
+- 零 npm 依赖是硬约束；新增能力优先用 Node 内置模块实现，不改 `package.json`
+- 存储层是 SQLite KV 表（`kv` / `kv_bad`），`Store` API 保持不变；新增数据集无需改表结构
+- `imapConfig.json` / `mailState.json` 由同步模块直接 fs 读写，不迁进 SQLite（迁移会丢配置与幂等状态）
+- 中文注释，只解释「为什么」；复用已有函数与命名风格，不新建重复模块
+- 授权码、密钥、cookie 等只写入 `.env.example` 或配置模板，禁止写入真实配置与生产数据
+- 改动前先通读相关文件；最小改动，不删除或重构既有代码
+- 新增配置项需同时补齐：默认值、GET 掩码回传、PUT 校验、前端表单、README
+
+## Debugging Protocol
+- 先跑对应 `tools/*-test.js`，失败时只贴关键断言行
+- 邮箱同步问题按链路排查：`imap.js` 抓取 → `mailbill.js` 解析 → `mailimport.js` 匹配入库
+- 首次配置邮箱先用「预演（不写库）」确认解析结果与匹配持卡，再真正同步
+- 手工验证 PDF 解析可用 `node tools/pdftext-test.js`
+
+## Risk Labels
+- **高风险**：授权码明文存 `data/imapConfig.json`，备份 `data/` 会带上它；环境变量预置时前端配置只读
+- **高风险**：`dryRun` 等无副作用开关上线前须做 capability probe，确认服务端真实支持，避免旧版静默忽略后走真实写入
+- **中风险**：邮件 UID 是幂等主键，状态写入失败可能导致重复导入（已有日志告警）
+- **中风险**：PDF 解析依赖 ToUnicode CMap，无映射表的扫描版 PDF 无法提取文字
+
+## Done Criteria
+- 相关 `node tools/*-test.js` 全部通过
+- 中行 PDF 样本实测能提取出金额、到期还款日、账单日、卡尾号
+- `dryRun` 不写库、重复拉取不重复导入、同卡同月账单唯一
+- 无新增 npm 依赖，无密钥硬编码，改动文件最小化
+
+## Maintenance
+- 新增银行账单版式：在 `server/mailbill.js` 的 `BILL_TEMPLATES` 注册表加一条模板（发件人正则 + 版式特征 + 解析入口 + 专属清洗），不改解析/清洗骨架；模板须「发件人+版式」双命中才生效，否则回退通用解析
+- 清洗消费明细按银行走 `cleanerForBank(bank)`：银行特有噪声（如招行 CN/商家序号、中行页码）放模板 `clean`，各银行共有噪声（卡尾/页码通用形态）保留在 `cleanMailTxn` 通用层
+- 新增 PDF 版式：在 `server/pdftext.js` 补充解码分支，并用真实样本补测试
+- 消费记录页「导入账单文件」复用邮件解析与 `applyParsed()`，只在 `routes.js` 加薄接口，不另写解析链路；用户选的银行必须覆盖自动推断，且匹配持卡银行必须一致（`matchMyCard()` 的「仅一张持卡」兜底在这里不适用）
+- 新增可导入银行：同步更新 `BILL_IMPORT_BANKS` 与 `/api/meta` 的 `billImportBanks`；如需专用解析，再在 `BILL_TEMPLATES` 注册并补 `sampleFrom`（文件导入没有真实发件人）
+- 长期不用的临时脚本不要留在 `tools/`

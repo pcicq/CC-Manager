@@ -82,7 +82,7 @@ async function withServer(inbox, fn) {
     seedMyCard(store);
     // unread: false —— 模拟「用户已在网页端看过」的账单邮件
     await withServer([
-      { uid: 901, raw: mail('招商银行信用卡账单', BILL_BODY), unread: false },
+      { uid: 901, raw: mail('招商银行电子账单', BILL_BODY), unread: false },
     ], async () => {
       const r = await mailimport.syncBills(store, {});
       check('扫描到 1 封（已读也搜到）', r.scanned === 1, String(r.scanned));
@@ -101,8 +101,8 @@ async function withServer(inbox, fn) {
     seedMyCard(store);
     mailimport.saveSavedConfig(dir, { user: 'u@qq.com', pass: 'code', sinceDays: 30, unreadOnly: true });
     await withServer([
-      { uid: 902, raw: mail('招商银行信用卡账单', BILL_BODY), unread: false },
-      { uid: 903, raw: mail('未读账单', BILL_BODY), unread: true },
+      { uid: 902, raw: mail('招商银行电子账单', BILL_BODY), unread: false },
+      { uid: 903, raw: mail('未读电子账单', BILL_BODY), unread: true },
     ], async () => {
       const r = await mailimport.syncBills(store, {});
       check('只扫描到 1 封（仅未读）', r.scanned === 1, String(r.scanned));
@@ -122,8 +122,8 @@ async function withServer(inbox, fn) {
     const old = new Date(Date.now() - 60 * 86400000).toUTCString();
     mailimport.saveSavedConfig(dir, { user: 'u@qq.com', pass: 'code', sinceDays: 7, unreadOnly: false });
     await withServer([
-      { uid: 904, raw: mail('近期账单', BILL_BODY, { date: recent }), date: recent, unread: false },
-      { uid: 905, raw: mail('很久以前的账单', BILL_BODY, { date: old }), date: old, unread: false },
+      { uid: 904, raw: mail('近期电子账单', BILL_BODY, { date: recent }), date: recent, unread: false },
+      { uid: 905, raw: mail('很久以前的电子账单', BILL_BODY, { date: old }), date: old, unread: false },
     ], async () => {
       const r = await mailimport.syncBills(store, {});
       check('只扫描到 1 封（超范围的不取）', r.scanned === 1, String(r.scanned));
@@ -138,7 +138,7 @@ async function withServer(inbox, fn) {
     const store = new Store(dir);
     seedMyCard(store);
     await withServer([
-      { uid: 906, raw: mail('招商银行信用卡账单', BILL_BODY), unread: false },
+      { uid: 906, raw: mail('招商银行电子账单', BILL_BODY), unread: false },
     ], async () => {
       const r1 = await mailimport.syncBills(store, {});
       check('首次导入 1 封', r1.imported === 1, String(r1.imported));

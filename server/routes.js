@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const path = require('path');
 const U = require('./util');
 const { SEED_CARDS, SEED_VERSION } = require('./seed');
 const notifier = require('./notifier');
@@ -9,6 +10,8 @@ const ics = require('./ics');
 const D = require('./dates');
 const A = require('./assets');
 const mailimport = require('./mailimport');
+const mb = require('./mailbill');
+const imap = require('./imap');
 
 // 版本号单一事实来源：根 package.json（启动加载一次）。
 // 页脚「CC-Manager vX.Y.Z」来自 /api/health，此前版本号在 health 与 package.json
@@ -181,6 +184,9 @@ const RESET_CYCLES = ['自然月', '自然年', '年费日', '一次性', '无�
 const BENEFIT_TYPES = ['境内接送机', '境外接送机', '境内机场贵宾楼', '机场龙腾悦途PP', '机场龙腾悦途PP（可餐食）', '代驾', '租车', '道路救援', '体检', '洗牙', '挂号', '挂号+导诊', '酒店优惠', '运动健身', '延误险', '积分兑换里程', '其他'];
 const CHANNELS = ['微信支付', '支付宝支付', '云闪付线上', '云闪付线下', 'ApplePay', '其他手机Pay', '美团支付', '抖音支付', '京东支付', '程支付', '多多支付', 'POS机刷卡'];
 const CATEGORIES = ['餐饮', '购物', '交通', '加油', '超市', '旅行', '娱乐', '医疗', '教育', '其他'];
+// 消费记录页「导入账单文件」的可选银行。与 mailbill.js 的银行模板注册表同名，
+// 未注册模板的银行走通用解析，但仍由这里约束可选范围，避免前端传任意值。
+const BILL_IMPORT_BANKS = ['中国银行', '招商银行', '广发银行', '浦发银行', '中信银行', '交通银行', '农业银行', '中国工商银行', '中国建设银行', '兴业银行', '光大银行', '平安银行', '民生银行'];
 
 // ---- 「我的持卡」批量导入 CSV ----
 // 与卡种 CSV 的区别：卡种 CSV 描述「市面上有什么卡」，本表描述「我持有哪张卡」。
@@ -559,6 +565,8 @@ function matchRoute(method, pathname) {
     ['POST', /^\/api\/mycards$/],
     ['PUT', /^\/api\/mycards\/([^/]+)$/],
     ['DELETE', /^\/api\/mycards\/([^/]+)$/],
+    ['GET', /^\/api\/consumptions$/],
+    ['POST', /^\/api\/bills\/import$/],
     ['GET', /^\/api\/mycards\/([^/]+)\/consumptions$/],
     ['POST', /^\/api\/mycards\/([^/]+)\/consumptions$/],
     ['POST', /^\/api\/mycards\/([^/]+)\/consumptions\/count$/],
@@ -633,7 +641,7 @@ async function handle(method, pathname, url, body, req) {
   // 前端（会员储值/卡票/知识库页）按顶层 state.meta.memCatLabels 等读取，
   // 结果下拉渲染成空壳——「会员储值页面分类不可选」的根因。保留 assets
   // 子对象以兼容可能存在的旧调用方，两处引用同一常量对象，零额外开销。
-  if (pathname === '/api/meta') return json(Object.assign({ channels: CHANNELS, categories: CATEGORIES, waiverTypes: WAIVER_TYPES, resetCycles: RESET_CYCLES, benefitTypes: BENEFIT_TYPES, csvHeader: CSV_HEADER, mycardsCsvHeader: MYCARD_CSV_HEADER, maxImportCards: MAX_IMPORT_CARDS, assets: getAssetMeta() }, getAssetMeta()));
+  if (pathname === '/api/meta') return json(Object.assign({ channels: CHANNELS, categories: CATEGORIES, waiverTypes: WAIVER_TYPES, resetCycles: RESET_CYCLES, benefitTypes: BENEFIT_TYPES, csvHeader: CSV_HEADER, mycardsCsvHeader: MYCARD_CSV_HEADER, maxImportCards: MAX_IMPORT_CARDS, billImportBanks: BILL_IMPORT_BANKS, assets: getAssetMeta() }, getAssetMeta()));
   if (pathname === '/api/shutdown') {
     // 需要鉴权（由 index.js 的 auth.guard 保证）；此处再加一层同源校验，
     // 阻断「隐藏表单 POST 到 /api/shutdown」这类 CSRF（GET/跨站来源一律拒绝）
@@ -1371,7 +1379,104 @@ async function handle(method, pathname, url, body, req) {
     return json({ ok: true });
   }
 
-  // ---- 消费记录 ----
+  // ---- 消费记录（全局）----
+  // 跨全部持卡返回消费明细，供「消费记录」页统一呈现（含邮箱同步来源）。
+  // 在册金额记录才返回：count 型是「补录笔数」，没有金额，不属于消费流水。
+  if (pathname === '/api/consumptions' && method === 'GET') {
+    const scope = url.searchParams.get('scope') || 'all';
+    const source = url.searchParams.get('source') || 'all';
+    const cardId = url.searchParams.get('myCardId') || '';
+    const now2 = new Date();
+    let recs = getConsumptions().filter((r) => r.type === 'amount');
+    if (cardId) recs = recs.filter((r) => r.myCardId === cardId);
+    if (source === 'mail') recs = recs.filter((r) => r.source === 'mail');
+    else if (source === 'file') recs = recs.filter((r) => r.source === 'file');
+    else if (source === 'manual') recs = recs.filter((r) => r.source !== 'mail' && r.source !== 'file');
+    if (scope === 'month') recs = recs.filter((r) => r.date >= U.toDateStr(new Date(now2.getFullYear(), now2.getMonth(), 1)));
+    else if (scope === 'year') recs = recs.filter((r) => r.date >= U.toDateStr(new Date(now2.getFullYear(), 0, 1)));
+    // 附带持卡名/银行：前端不必再按 myCardId 回查 state.mycards
+    const cardById = new Map(getMyCards().map((m) => [m.id, m]));
+    const rows = recs.map((r) => {
+      const m = cardById.get(r.myCardId) || {};
+      return Object.assign({}, r, {
+        cardName: m.alias || m.name || '',
+        // 邮件同步时写入的银行标签优先于持卡表（账单发件人更贴近真实交易银行）
+        bank: r.bank || m.bank || '',
+      });
+    });
+    rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (a.createdAt < b.createdAt ? 1 : -1)));
+    const total = rows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    return json({ records: rows, total, count: rows.length });
+  }
+
+  // ---- 账单文件导入（消费记录页）----
+  // 用户选银行 + 上传账单文件，复用邮件解析与入库链路；dryRun=true 只预演不写库。
+  if (pathname === '/api/bills/import' && method === 'POST') {
+    const b = body && typeof body === 'object' ? body : {};
+    const bank = String(b.bank || '').trim();
+    const fileName = String(b.fileName || '').trim();
+    const base64 = String(b.base64 || '');
+    if (BILL_IMPORT_BANKS.indexOf(bank) < 0) return err('请选择有效的银行');
+    if (!fileName) return err('缺少文件名');
+    if (!base64) return err('文件内容为空');
+
+    let buf;
+    try { buf = Buffer.from(base64, 'base64'); } catch (e) { return err('文件内容格式错误'); }
+    if (!buf.length) return err('文件内容为空');
+    // readBody 上限 20MB，而 base64 会膨胀 1/3：原始文件必须留出余量，
+    // 否则 15MB 文件编码后正好顶到 20MB 被 413 拒掉。12MB 编码后约 16MB，安全。
+    if (buf.length > 12 * 1024 * 1024) return err('文件过大（上限 12MB）');
+
+    const ext = path.extname(fileName).toLowerCase();
+    const from = mb.bankSampleFrom(bank);
+    let parsed;
+    if (ext === '.pdf') {
+      parsed = mb.parseBillPdf(buf, { mail: { subject: fileName, from } });
+    } else if (ext === '.eml') {
+      const mail = imap.parseMessage(buf);
+      // 用户选的银行优先：覆盖原发件人，保证「发件人+版式」模板双命中仍能生效
+      if (from) mail.from = from;
+      parsed = mb.parseBillMail(mail, {});
+    } else if (ext === '.html' || ext === '.htm' || ext === '.txt') {
+      const text = buf.toString('utf8');
+      const isHtml = ext !== '.txt';
+      parsed = mb.parseBillMail({
+        subject: fileName, from,
+        html: isHtml ? text : '', text: isHtml ? '' : text,
+      }, {});
+    } else {
+      return err('不支持的文件类型 ' + ext + '（支持 pdf / eml / html / txt）');
+    }
+
+    // 文件名不一定带银行名，用户在弹窗里显式选的银行优先于自动推断
+    parsed.bank = bank;
+    if (!parsed.ok) return err(parsed.reason || '账单解析失败：未识别到金额');
+    if (!parsed.month) return err('未识别到账单月份');
+
+    const matched = mailimport.matchMyCard(getMyCards(), parsed);
+    // matchMyCard 有一条「仅一张持卡就直接用」的兜底，邮箱同步时可接受；
+    // 文件导入是用户显式选银行，绝不能把广发账单挂到仅有的交通银行卡上。
+    if (!matched || matched.card.bank !== bank) {
+      return err('「我的持卡」中没有匹配的 ' + bank + ' 信用卡，请先添加对应持卡');
+    }
+
+    const dryRun = b.dryRun === true;
+    const actions = mailimport.applyParsed(store, parsed, matched, {
+      dryRun, source: 'file', sourceFile: fileName,
+    });
+    return json({
+      ok: true, dryRun, bank, fileName,
+      matched: { id: matched.card.id, name: matched.card.alias || matched.card.name || '', reason: matched.reason },
+      parsed: {
+        amount: parsed.amount, month: parsed.month,
+        dueDate: parsed.dueDate || '', cardTail: parsed.cardTail || '',
+        txnCount: (parsed.txns || []).length,
+      },
+      actions,
+    });
+  }
+
+  // ---- 消费记录（按卡，兼容原有抽屉/详情）----
   const consMatch = pathname.match(/^\/api\/mycards\/([^/]+)\/consumptions$/);
   if (consMatch && method === 'GET') {
     const mc = getMyCards().find((m) => m.id === consMatch[1]);
@@ -2192,6 +2297,8 @@ async function handle(method, pathname, url, body, req) {
       source: cfg.source,
       sinceDays: cfg.sinceDays,
       unreadOnly: cfg.unreadOnly,
+      mailbox: cfg.mailbox,
+      subjectKeyword: cfg.subjectKeyword,
       // 环境变量里已配好时，前端不允许覆盖（避免用户改坏部署级预置配置）
       envLocked: cfg.source === 'env',
     });
@@ -2216,9 +2323,13 @@ async function handle(method, pathname, url, body, req) {
     if ('enabled' in incoming) next.enabled = incoming.enabled === true || incoming.enabled === '1';
     if ('sinceDays' in incoming) {
       const n = parseInt(incoming.sinceDays, 10);
-      next.sinceDays = (n > 0 && n <= 365) ? n : 30;
+      // 0 = 不限天数（扫全部邮件）；QQ 邮箱把 IMAP 收取范围改成「全部」后历史账单才可见
+      next.sinceDays = (Number.isFinite(n) && n >= 0 && n <= 365) ? n : 30;
     }
     if ('unreadOnly' in incoming) next.unreadOnly = incoming.unreadOnly === true || incoming.unreadOnly === '1';
+    if ('mailbox' in incoming) next.mailbox = String(incoming.mailbox || '').trim() || 'INBOX';
+    // 主题过滤关键词：清空 = 关闭该条件（不过滤）；不清空则去掉首尾空白
+    if ('subjectKeyword' in incoming) next.subjectKeyword = String(incoming.subjectKeyword || '').trim();
     // 两者其一为空则视为未配置完整
     if (!next.user || !next.pass) next.enabled = false;
     mailimport.saveSavedConfig(store.dir, next);
@@ -2256,6 +2367,8 @@ async function handle(method, pathname, url, body, req) {
       user: maskEmail(cfg.user),
       sinceDays: cfg.sinceDays,
       unreadOnly: cfg.unreadOnly,
+      mailbox: cfg.mailbox,
+      subjectKeyword: cfg.subjectKeyword,
       processedCount: uids.length,
       recent: recent,
       unrecognized: unrecognized,

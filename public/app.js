@@ -18,6 +18,12 @@ function fmtMoney(n) {
   const v = Number(n) || 0;
   return '¥' + v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
+// 带符号金额：负数写成 -¥50.00（而不是 ¥-50.00），用于退款等冲减项。
+// 消费页统一「花费视角」：消费为正、退款为负，明细求和即实际消费。
+function fmtSignedMoney(n) {
+  const v = Number(n) || 0;
+  return (v < 0 ? '-' : '') + '¥' + Math.abs(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
 function fmtInt(n) { return (Number(n) || 0).toLocaleString('zh-CN'); }
 function today() {
   const d = new Date();
@@ -2953,7 +2959,8 @@ async function loadConsumptions() {
       stats.innerHTML =
         statCard('流水笔数', fmtInt(data.count) + ' 条', '消费 + 退款，不含还款', false) +
         statCard('消费合计', fmtMoney(data.total), fmtInt(data.spendCount || 0) + ' 笔消费', false) +
-        statCard('退款合计', fmtMoney(data.refundTotal || 0), fmtInt(data.refundCount || 0) + ' 笔退款', false) +
+        statCard('退款合计', fmtSignedMoney(-(data.refundTotal || 0)), fmtInt(data.refundCount || 0) + ' 笔退款 · 冲减消费', false) +
+        statCard('实际消费', fmtMoney(data.netTotal || 0), '= 消费合计 − 退款合计', false) +
         statCard('邮箱同步', fmtInt(data.mailCount || 0) + ' 笔', '来自账单邮件清洗', false);
     }
     const recs = data.records || [];
@@ -3002,7 +3009,7 @@ async function loadConsumptions() {
           '<td>' + esc(r.category || '其他') + '</td>' +
           '<td>' + esc(r.note || '') + '</td>' +
           '<td>' + sourceLabel + '</td>' +
-          '<td class="amount">' + (isRefund ? '+' : '') + fmtMoney(r.amount) + '</td>' +
+          '<td class="amount">' + (isRefund ? fmtSignedMoney(-r.amount) : fmtMoney(r.amount)) + '</td>' +
           '<td class="row-del"><button class="link-btn danger" data-cons-del="' + esc(r.id) + '" data-cons-card="' + esc(r.myCardId) + '" title="删除这条记录">删</button></td>' +
           '</tr>';
       }).join('') + '</tbody></table>' + pagerHtml;

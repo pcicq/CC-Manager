@@ -60,7 +60,8 @@ CC-Manager 是信用卡管理工具（Docker 版）：卡种数据库 + 我的�
 - 消费记录页「导入账单文件」复用邮件解析与 `applyParsed()`，只在 `routes.js` 加薄接口，不另写解析链路；用户选的银行必须覆盖自动推断，且银行+后四位必须双命中；匹配不到允许先入库（持卡栏留空），新增/编辑/导入持卡后由 `mailimport.relinkRecords()` 自动回填。全链路禁止「仅一张持卡」兜底，否则会把所有银行的账单挂到同一张卡
 - 新增可导入银行：同步更新 `BILL_IMPORT_BANKS` 与 `/api/meta` 的 `billImportBanks`；如需专用解析，再在 `BILL_TEMPLATES` 注册并补 `sampleFrom`（文件导入没有真实发件人）
 - `/api/consumptions` 的 `page/pageSize` 是可选参数：缺省仍返回全量（兼容老调用），显式 `pageSize` 才切片；`total/count/mailCount` 始终按筛选后全量算，不能随当前页波动
-- 流水类型：消费 `type='amount'`（老数据无 `type` 按消费处理），退款 `type='refund'`；还款/转账/存入等逆向交易按原始摘要二次识别后排除，不进流水也不计入统计。`/api/consumptions` 用 `type=all|amount|refund` 筛选；`total` 只统计消费，退款单独进 `refundTotal`，`spendCount/refundCount` 拆分笔数。判重键包含 `type`，避免同日同额同摘要的消费与退款互相覆盖
+- 流水类型：消费 `type='amount'`（老数据无 `type` 按消费处理），退款 `type='refund'`；还款/转账/存入等逆向交易按原始摘要二次识别后排除，不进流水也不计入统计。`/api/consumptions` 用 `type=all|amount|refund` 筛选；`total` 只统计消费，退款单独进 `refundTotal`，`netTotal = total − refundTotal` 是实际消费（按分取整避免浮点尾差），`spendCount/refundCount` 拆分笔数。判重键包含 `type`，避免同日同额同摘要的消费与退款互相覆盖
+- 金额符号统一「花费视角」：消费正数无符号、退款显示负数（`fmtSignedMoney` 输出 `-¥50.00`），退款合计也带负号；明细金额直接求和即 `netTotal`。**不要**改成消费负/退款正的收支视角——那是另一套口径，混用会让「实际消费」对不上
 - `/api/consumptions` 的筛选参数可叠加：`scope/source/type/myCardId/dateFrom/dateTo/bank`。`dateFrom/dateTo` 为 `YYYY-MM-DD` 字符串比较（非法格式直接忽略），与 `scope` 是 AND 关系，前端填日期时把 `scope` 归位到 `all`、选快捷范围时清空日期，双向互斥避免两个时间条件打架；`bank` 必须在「附带展示银行」之后过滤（记录 `bank` 优先、回退持卡 `bank`），否则记录没写银行但有持卡时会漏筛。银行下拉选项取 `meta.billImportBanks ∪ 我的持卡银行`
 - 邮件解析结果必须落 `mailArchive`（按 UID 幂等，含完整 `parsed.txns` 与退款标记），它是业务事实源；业务数据（账单/流水）从它派生。改退款/还款识别或清洗规则后，用 `POST /api/mails/replay` 从存档重放补历史，不重拉邮箱、幂等不重复写。没有存档的历史邮件需先 `POST /api/mails/sync {force:true}` 全量重拉补档（忽略 processed / sinceDays / unreadOnly），再 replay
 - 长期不用的临时脚本不要留在 `tools/`

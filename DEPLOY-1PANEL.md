@@ -39,18 +39,18 @@ cd CC-Manager
 
 # 交叉构建 amd64 并载入本地（Docker Desktop 的 buildx 自带 QEMU，能跑）
 docker buildx build --builder desktop-linux --platform linux/amd64 --load \
-  -t cc-manager:1.4.5-amd64 .
+  -t cc-manager:1.4.6-amd64 .
 
 # 导出成 tar，1Panel 可直接导入
 mkdir -p dist
-docker save cc-manager:1.4.5-amd64 -o dist/cc-manager-1.4.5-amd64.tar
+docker save cc-manager:1.4.6-amd64 -o dist/cc-manager-1.4.6-amd64.tar
 ```
 
 **如果服务器是 arm64**（软路由、ARM 小主机）：去掉 `--platform` 参数即可：
 
 ```bash
-docker build -t cc-manager:1.4.5-arm64 .
-docker save cc-manager:1.4.5-arm64 -o dist/cc-manager-1.4.5-arm64.tar
+docker build -t cc-manager:1.4.6-arm64 .
+docker save cc-manager:1.4.6-arm64 -o dist/cc-manager-1.4.6-arm64.tar
 ```
 
 **不确定服务器架构？** 先查：
@@ -70,7 +70,7 @@ docker buildx build --builder desktop-linux \
 docker login hkccr.ccs.tencentyun.com
 docker buildx build --builder desktop-linux \
   --platform linux/amd64,linux/arm64 \
-  --push -t hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.5 .
+  --push -t hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.6 .
 ```
 
 > ⚠️ 多架构镜像**只能 push，不能 load**（`docker load` 不接受 manifest list）。
@@ -85,8 +85,8 @@ docker buildx build --builder desktop-linux \
 镜像已推送到腾讯云容器镜像服务，**amd64 + arm64 双架构**：
 
 ```
-hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.5
-digest: sha256:4f8bbe5f0891f2f9bed5d2135058ef858dfed12f42b27c67f2564468ba571dde
+hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.6
+digest: sha256:7112c31afd8043a5ef6db3117b795f5c30a6c2ceb381b139d3c1039d18b039af
 ```
 
 面板里操作：
@@ -97,7 +97,7 @@ digest: sha256:4f8bbe5f0891f2f9bed5d2135058ef858dfed12f42b27c67f2564468ba571dde
    走 §1.3 的 tar 导入，或用 `docker login` 手工登录：
    `docker login hkccr.ccs.tencentyun.com -u <用户名> -p <密码>`）
 2. **容器 → 镜像 → 拉取**：填 `hkccr.ccs.tencentyun.com/pcicq/ccmanager`，
-   标签 `1.4.5`
+   标签 `1.4.6`
 
 > 拉下来的镜像会自动选对架构（服务器 amd64 就取 amd64 那份，arm64 同理）。
 
@@ -110,12 +110,12 @@ digest: sha256:4f8bbe5f0891f2f9bed5d2135058ef858dfed12f42b27c67f2564468ba571dde
 
 不想在面板里配仓库认证的话，用本地构建好的 tar：
 
-1. 把 `dist/cc-manager-1.4.5-amd64.tar` 上传到 1Panel 服务器（面板「主机 → 文件」）
+1. 把 `dist/cc-manager-1.4.6-amd64.tar` 上传到 1Panel 服务器（面板「主机 → 文件」）
 2. **容器 → 镜像 → 导入**：选那个 tar 文件，等进度条走完
 
 > ⚠️ tar 只有 amd64。服务器若是 arm64，这个文件用不了 ——
 > 走 §1.2 拉 TCR 上的多架构镜像，或本地用
-> `docker buildx build --builder desktop-linux --platform linux/arm64 --load -t cc-manager:1.4.5-arm64 .`
+> `docker buildx build --builder desktop-linux --platform linux/arm64 --load -t cc-manager:1.4.6-arm64 .`
 > 单独构建一份。
 
 ### 1.3 创建编排
@@ -126,7 +126,7 @@ digest: sha256:4f8bbe5f0891f2f9bed5d2135058ef858dfed12f42b27c67f2564468ba571dde
 ```yaml
 services:
   cc-manager:
-    image: hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.5
+    image: hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.6
     container_name: cc-manager
     ports:
       - "127.0.0.1:3000:3000"
@@ -142,7 +142,7 @@ services:
 
 | 占位 | 怎么改 |
 |---|---|
-| `image:` | 已是完整地址 `hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.5`，不用改 |
+| `image:` | 已是完整地址 `hkccr.ccs.tencentyun.com/pcicq/ccmanager:1.4.6`，不用改 |
 | `AUTH_TOKEN` | `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"` 生成 |
 | 数据目录 | 换成你自己的路径（见下） |
 

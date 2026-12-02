@@ -150,15 +150,18 @@ function makeDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'cons-')); }
     const all = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions'), {});
     check('退款进列表，count 被排除', all.body.count === 3 && all.body.records.some((x) => x.id === 'r1'), JSON.stringify(all.body.records.map((x) => x.id)));
     check('消费合计不含退款', all.body.total === 30 && all.body.refundTotal === 5, JSON.stringify({ t: all.body.total, r: all.body.refundTotal }));
+    check('实际消费 = 消费 − 退款', all.body.netTotal === 25, JSON.stringify({ net: all.body.netTotal }));
     check('笔数拆分正确', all.body.spendCount === 2 && all.body.refundCount === 1, JSON.stringify({ s: all.body.spendCount, r: all.body.refundCount }));
 
     const refunds = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?type=refund'), {});
     check('仅退款筛选', refunds.body.count === 1 && refunds.body.records[0].type === 'refund', JSON.stringify(refunds.body.records));
     check('退款筛选下消费合计为 0', refunds.body.total === 0 && refunds.body.refundTotal === 5, JSON.stringify({ t: refunds.body.total, r: refunds.body.refundTotal }));
+    check('仅退款时实际消费为负', refunds.body.netTotal === -5, JSON.stringify({ net: refunds.body.netTotal }));
 
     const spends = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?type=amount'), {});
     check('仅消费筛选', spends.body.count === 2 && spends.body.records.every((x) => x.type === 'amount'), JSON.stringify(spends.body.records.map((x) => x.type)));
     check('消费筛选下退款合计为 0', spends.body.total === 30 && spends.body.refundTotal === 0, JSON.stringify({ t: spends.body.total, r: spends.body.refundTotal }));
+    check('仅消费时实际消费等于消费合计', spends.body.netTotal === 30, JSON.stringify({ net: spends.body.netTotal }));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
@@ -198,8 +201,8 @@ function makeDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'cons-')); }
     const byBank = await q('?bank=中国银行');
     check('银行筛选命中记录银行与持卡回退银行', byBank.body.count === 2 && byBank.body.records.map((r) => r.id).sort().join(',') === 'd3,d4',
       JSON.stringify(byBank.body.records.map((r) => r.id)));
-    check('银行筛选后统计同步', byBank.body.total === 30 && byBank.body.refundTotal === 5 && byBank.body.spendCount === 1 && byBank.body.refundCount === 1,
-      JSON.stringify({ t: byBank.body.total, r: byBank.body.refundTotal }));
+    check('银行筛选后统计同步', byBank.body.total === 30 && byBank.body.refundTotal === 5 && byBank.body.spendCount === 1 && byBank.body.refundCount === 1 && byBank.body.netTotal === 25,
+      JSON.stringify({ t: byBank.body.total, r: byBank.body.refundTotal, net: byBank.body.netTotal }));
 
     const combo = await q('?bank=中国银行&dateFrom=2026-11-01&dateTo=2026-11-30&type=refund');
     check('银行+日期+类型叠加', combo.body.count === 1 && combo.body.records[0].id === 'd3', JSON.stringify(combo.body.records));

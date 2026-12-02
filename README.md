@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.5 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.5
+docker build -t cc-manager:1.4.6 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.6
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -391,7 +391,7 @@ IMAP_ENABLED=1
 同步解析出的逐笔消费会先清洗再入库（`server/mailbill.js` 的 `cleanMailTxn()`）：
 
 - 摘要去掉完整卡号与 `**** 3305` 这类掩码尾号、页码 / 页脚噪声，压缩多余空白
-- 金额统一转正；退款 / 还款行不进入消费记录
+- 金额统一转正；还款行不进入消费记录，退款作为冲减项进流水（`type='refund'`，显示为负数）
 - 按摘要关键词推断支付渠道与消费分类；入库明细标记 `source: 'mail'`
 - **每笔明细独立成一条消费记录**，不汇总；判重按「日期 + 金额 + 完整摘要 + 卡尾号」，
   空摘要不会被误判为重复（旧版用摘要前缀匹配，会把不同明细吞掉）

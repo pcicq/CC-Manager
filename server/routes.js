@@ -1484,6 +1484,9 @@ async function handle(method, pathname, url, body, req) {
     const refundRows = filtered.filter((r) => r.type === 'refund');
     const total = spendRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
     const refundTotal = refundRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    // 实际消费 = 总消费 − 总退款。按分取整避免浮点尾差（如 1550.0000000000002）。
+    // 退款在明细里显示为负数，所以这个值也等于筛选后所有流水金额的直接求和。
+    const netTotal = Math.round((total - refundTotal) * 100) / 100;
     const mailCount = filtered.filter((r) => r.source === 'mail').length;
     let records = filtered;
     let totalPages = 1;
@@ -1494,7 +1497,7 @@ async function handle(method, pathname, url, body, req) {
       records = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
     }
     return json({
-      records, total, refundTotal,
+      records, total, refundTotal, netTotal,
       count, spendCount: spendRows.length, refundCount: refundRows.length,
       mailCount, page: currentPage, pageSize, totalPages,
     });

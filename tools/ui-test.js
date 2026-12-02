@@ -541,6 +541,27 @@ async function main() {
     check('卡/票页交互前置：造券数据成功', false, 'API 创建失败');
   }
 
+  // ---- 17.5 消费页：实际消费统计与退款符号口径 ----
+  // 在 eval 末尾追加表达式，才能拿到严格模式下 eval 内的函数（外部 w.fmtSignedMoney 取不到）
+  const signed = w.eval(appJs + '\n;[fmtSignedMoney(-12.5), fmtSignedMoney(0), fmtSignedMoney(12.5)].join("|")');
+  const parts = String(signed).split('|');
+  check('退款金额带负号且格式正确', parts[0] === '-¥12.50', signed);
+  check('零金额不带负号', parts[1] === '¥0.00', signed);
+  check('消费金额保持正数无符号', parts[2] === '¥12.50', signed);
+  $('.nav-item[data-page="consumptions"]').click();
+  const consLoaded = await waitFor(() => {
+    const el = $('#consumption-stats');
+    return el && el.textContent.includes('实际消费');
+  });
+  check('消费页含「实际消费」统计卡', !!consLoaded);
+  if (consLoaded) {
+    // waitFor 只返回布尔值，元素要从 DOM 重新取
+    const txt = $('#consumption-stats').textContent;
+    check('实际消费标注计算公式', txt.includes('= 消费合计 − 退款合计'), txt);
+  }
+  $('.nav-item[data-page="mycards"]').click();
+  await sleep(200);
+
   // ---- 18. 页面错误 ----
   check('运行期间无未捕获页面错误', pageErrors.length === 0, pageErrors.join('; '));
 

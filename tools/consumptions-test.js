@@ -133,6 +133,86 @@ function makeDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'cons-')); }
   }
 
   console.log('');
+  console.log('=== 4. 退款进流水、还款不统计、类型筛选 ===');
+  {
+    const dir = makeDir();
+    const store = new Store(dir);
+    routes.init(store);
+    store.write('mycards', [{ id: 'mc1', bank: '招商银行', name: '经典白', last4: '1234' }]);
+    const now = new Date().toISOString();
+    store.write('consumptions', [
+      { id: 's1', myCardId: 'mc1', date: '2026-11-01', type: 'amount', amount: 10, source: 'mail', bank: '招商银行', cardTail: '1234', createdAt: now },
+      { id: 's2', myCardId: 'mc1', date: '2026-11-02', type: 'amount', amount: 20, source: 'mail', bank: '招商银行', cardTail: '1234', createdAt: now },
+      { id: 'r1', myCardId: 'mc1', date: '2026-11-03', type: 'refund', amount: 5, source: 'mail', bank: '招商银行', cardTail: '1234', note: '商户退款', createdAt: now },
+      { id: 'c1', myCardId: 'mc1', date: '2026-11-04', type: 'count', count: 3, createdAt: now },
+    ]);
+
+    const all = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions'), {});
+    check('退款进列表，count 被排除', all.body.count === 3 && all.body.records.some((x) => x.id === 'r1'), JSON.stringify(all.body.records.map((x) => x.id)));
+    check('消费合计不含退款', all.body.total === 30 && all.body.refundTotal === 5, JSON.stringify({ t: all.body.total, r: all.body.refundTotal }));
+    check('笔数拆分正确', all.body.spendCount === 2 && all.body.refundCount === 1, JSON.stringify({ s: all.body.spendCount, r: all.body.refundCount }));
+
+    const refunds = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?type=refund'), {});
+    check('仅退款筛选', refunds.body.count === 1 && refunds.body.records[0].type === 'refund', JSON.stringify(refunds.body.records));
+    check('退款筛选下消费合计为 0', refunds.body.total === 0 && refunds.body.refundTotal === 5, JSON.stringify({ t: refunds.body.total, r: refunds.body.refundTotal }));
+
+    const spends = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?type=amount'), {});
+    check('仅消费筛选', spends.body.count === 2 && spends.body.records.every((x) => x.type === 'amount'), JSON.stringify(spends.body.records.map((x) => x.type)));
+    check('消费筛选下退款合计为 0', spends.body.total === 30 && spends.body.refundTotal === 0, JSON.stringify({ t: spends.body.total, r: spends.body.refundTotal }));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  console.log('');
+  console.log('=== 5. 日期区间、银行筛选与叠加 ===');
+  {
+    const dir = makeDir();
+    const store = new Store(dir);
+    routes.init(store);
+    store.write('mycards', [
+      { id: 'mc1', bank: '招商银行', name: '经典白', last4: '1234' },
+      { id: 'mc2', bank: '中国银行', name: '长城卡', last4: '5678' },
+    ]);
+    const now = new Date().toISOString();
+    store.write('consumptions', [
+      { id: 'd1', myCardId: 'mc1', date: '2026-11-01', type: 'amount', amount: 10, bank: '招商银行', source: 'mail', createdAt: now },
+      { id: 'd2', myCardId: 'mc1', date: '2026-11-15', type: 'amount', amount: 20, bank: '招商银行', source: 'mail', createdAt: now },
+      { id: 'd3', myCardId: 'mc2', date: '2026-11-30', type: 'refund', amount: 5, bank: '中国银行', source: 'mail', createdAt: now },
+      // 记录缺 bank，靠持卡表回退展示中国银行，银行筛选必须能命中
+      { id: 'd4', myCardId: 'mc2', date: '2026-12-01', type: 'amount', amount: 30, source: 'manual', createdAt: now },
+    ]);
+    const q = async (qs) => routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions' + qs), {});
+
+    const range = await q('?dateFrom=2026-11-10&dateTo=2026-11-30');
+    check('日期区间含边界', range.body.count === 2 && range.body.records.map((r) => r.id).sort().join(',') === 'd2,d3',
+      JSON.stringify(range.body.records.map((r) => r.id)));
+    const oneDay = await q('?dateFrom=2026-11-01&dateTo=2026-11-01');
+    check('单日区间', oneDay.body.count === 1 && oneDay.body.records[0].id === 'd1', JSON.stringify(oneDay.body.records));
+    const fromOnly = await q('?dateFrom=2026-11-02');
+    check('仅开始日期', fromOnly.body.count === 3 && fromOnly.body.records.every((r) => r.date >= '2026-11-02'),
+      JSON.stringify(fromOnly.body.records.map((r) => r.date)));
+    const toOnly = await q('?dateTo=2026-11-30');
+    check('仅结束日期', toOnly.body.count === 3, String(toOnly.body.count));
+    const badDate = await q('?dateFrom=bad&dateTo=2026-13-99');
+    check('非法日期被忽略', badDate.body.count === 4, String(badDate.body.count));
+
+    const byBank = await q('?bank=中国银行');
+    check('银行筛选命中记录银行与持卡回退银行', byBank.body.count === 2 && byBank.body.records.map((r) => r.id).sort().join(',') === 'd3,d4',
+      JSON.stringify(byBank.body.records.map((r) => r.id)));
+    check('银行筛选后统计同步', byBank.body.total === 30 && byBank.body.refundTotal === 5 && byBank.body.spendCount === 1 && byBank.body.refundCount === 1,
+      JSON.stringify({ t: byBank.body.total, r: byBank.body.refundTotal }));
+
+    const combo = await q('?bank=中国银行&dateFrom=2026-11-01&dateTo=2026-11-30&type=refund');
+    check('银行+日期+类型叠加', combo.body.count === 1 && combo.body.records[0].id === 'd3', JSON.stringify(combo.body.records));
+    const paged = await q('?bank=中国银行&page=1&pageSize=1');
+    check('银行筛选后分页统计按全量', paged.body.records.length === 1 && paged.body.count === 2 && paged.body.totalPages === 2,
+      JSON.stringify({ n: paged.body.records.length, c: paged.body.count, tp: paged.body.totalPages }));
+    const withScope = await q('?scope=year&dateFrom=2026-12-01');
+    check('快捷范围与日期区间叠加', withScope.body.count === 1 && withScope.body.records[0].id === 'd4',
+      JSON.stringify(withScope.body.records.map((r) => r.id)));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  console.log('');
   console.log('========================================');
   console.log('结果: 通过 ' + passed + ' / 失败 ' + failed);
   process.exit(failed ? 1 : 0);

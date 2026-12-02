@@ -122,7 +122,7 @@ function makeEml(subject, from, text) {
     check('明细 4 条', dry.body.parsed.txnCount === 4, String(dry.body.parsed.txnCount));
     check('匹配到广发卡', dry.body.matched && dry.body.matched.id === 'cgb1', JSON.stringify(dry.body.matched));
     const dryCons = (dry.body.actions || []).find((a) => a.type === 'consumptions');
-    check('预演报告新增 2 条消费（还款/退款已过滤）', dryCons && dryCons.added === 2, JSON.stringify(dryCons));
+    check('预演新增 2 消费 + 1 退款，还款排除', dryCons && dryCons.added === 3 && dryCons.refunds === 1 && dryCons.repayments === 1, JSON.stringify(dryCons));
     check('预演未写库', store.readArray('bills').length === 0 && store.readArray('consumptions').length === 0,
       'bills=' + store.readArray('bills').length + ' cons=' + store.readArray('consumptions').length);
 
@@ -132,8 +132,10 @@ function makeEml(subject, from, text) {
     const cons = store.readArray('consumptions');
     check('写入 1 条账单', bills.length === 1 && bills[0].month === '2026-11', JSON.stringify(bills));
     check('账单备注标记文件导入', bills[0] && bills[0].note.indexOf('文件导入') === 0, bills[0] && bills[0].note);
-    check('写入 2 条消费明细', cons.length === 2, String(cons.length));
-    check('消费记录 source=file', cons.every((c) => c.source === 'file'), JSON.stringify(cons.map((c) => c.source)));
+    check('写入 2 消费 + 1 退款', cons.length === 3, String(cons.length));
+    check('退款单独标记 type=refund', cons.filter((c) => c.type === 'refund').length === 1, JSON.stringify(cons.map((c) => c.type)));
+    check('还款未进流水', cons.every((c) => !/还款|自助终端/.test(c.note || '')), JSON.stringify(cons.map((c) => c.note)));
+    check('流水记录 source=file', cons.every((c) => c.source === 'file'), JSON.stringify(cons.map((c) => c.source)));
     check('消费记录带来源文件名', cons.every((c) => c.sourceFile === '广发账单2026-11.txt'), JSON.stringify(cons.map((c) => c.sourceFile)));
     check('消费记录带银行标签', cons.every((c) => c.bank === '广发银行'), JSON.stringify(cons.map((c) => c.bank)));
     check('消费记录带脱敏卡号', cons.every((c) => c.cardTail === '1617'), JSON.stringify(cons.map((c) => c.cardTail)));
@@ -141,9 +143,9 @@ function makeEml(subject, from, text) {
 
     const again = await importer(store, Object.assign({ dryRun: false }, payload));
     check('重复导入账单不新增', store.readArray('bills').length === 1, String(store.readArray('bills').length));
-    check('重复导入消费不新增', store.readArray('consumptions').length === 2, String(store.readArray('consumptions').length));
+    check('重复导入流水不新增', store.readArray('consumptions').length === 3, String(store.readArray('consumptions').length));
     const againCons = (again.body.actions || []).find((a) => a.type === 'consumptions');
-    check('重复导入报告全部跳过', againCons && againCons.added === 0 && againCons.skipped === 2, JSON.stringify(againCons));
+    check('重复导入报告全部跳过', againCons && againCons.added === 0 && againCons.skipped === 3, JSON.stringify(againCons));
 
     // 手动记录不能混进 source=file，file 也不能混进 manual
     const consAll = store.readArray('consumptions');
@@ -151,7 +153,7 @@ function makeEml(subject, from, text) {
     store.write('consumptions', consAll);
     const files = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?source=file'), {});
     const manuals = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?source=manual'), {});
-    check('source=file 只返回文件导入', files.body.count === 2, String(files.body.count));
+    check('source=file 只返回文件导入', files.body.count === 3, String(files.body.count));
     check('source=manual 只返回手动记录', manuals.body.count === 1, String(manuals.body.count));
     fs.rmSync(dir, { recursive: true, force: true });
   }

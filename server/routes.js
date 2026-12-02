@@ -985,7 +985,8 @@ async function handle(method, pathname, url, body, req) {
       safeCons.push({
         id: newId,
         myCardId: newMyId,
-        type: r.type === 'count' ? 'count' : 'amount',
+        // 退款是独立流水类型，不能被归一成消费（否则恢复备份后退单会变成支出）
+        type: r.type === 'count' ? 'count' : (r.type === 'refund' ? 'refund' : 'amount'),
         date: U.parseDateStr(r.date) ? String(r.date) : U.todayStr(),
         amount: isFinite(amount) ? Math.max(0, Math.min(MAX_MONEY, Math.round(amount * 100) / 100)) : 0,
         count: validCount(r.count) || 0,
@@ -995,7 +996,14 @@ async function handle(method, pathname, url, body, req) {
         createdAt: U.parseDateStr(String(r.createdAt || '').slice(0, 10)) ? String(r.createdAt) : nowDate.toISOString(),
       });
       // 账单联动镜像记录保留来源标记（丢了会导致后续账单改额无法定位同步对象）
-      if (typeof r.fromBill === 'string' && r.fromBill) safeCons[safeCons.length - 1].fromBill = r.fromBill;
+      const restored = safeCons[safeCons.length - 1];
+      if (typeof r.fromBill === 'string' && r.fromBill) restored.fromBill = r.fromBill;
+      // 身份标签与溯源字段不能丢：恢复备份后还要靠它们回填持卡、展示来源
+      if (r.bank) restored.bank = String(r.bank).slice(0, 40);
+      if (r.cardTail) restored.cardTail = String(r.cardTail).replace(/\D/g, '').slice(-4);
+      if (r.source) restored.source = String(r.source).slice(0, 20);
+      if (r.sourceFile) restored.sourceFile = String(r.sourceFile).slice(0, 200);
+      if (r.mailUid) restored.mailUid = String(r.mailUid).slice(0, 100);
     }
 
     // —— 权益使用记录（merge 幂等：id 已存在的记录跳过）——
@@ -1056,7 +1064,11 @@ async function handle(method, pathname, url, body, req) {
         createdAt: U.parseDateStr(String(r.createdAt || '').slice(0, 10)) ? String(r.createdAt) : nowDate.toISOString(),
       });
       // 联动标记随备份迁移（PUT 改额时依据它同步镜像消费）
-      if (r.countAsSpend) safeBills[safeBills.length - 1].countAsSpend = true;
+      const restoredBill = safeBills[safeBills.length - 1];
+      if (r.countAsSpend) restoredBill.countAsSpend = true;
+      // 账单同样按银行+尾号回填持卡，恢复后不能丢身份标签
+      if (r.bank) restoredBill.bank = String(r.bank).slice(0, 40);
+      if (r.cardTail) restoredBill.cardTail = String(r.cardTail).replace(/\D/g, '').slice(-4);
     }
 
     // —— 扩展资产（v2 备份新增，旧 v1 备份没有这些字段则按空数组处理）——
@@ -1401,13 +1413,20 @@ async function handle(method, pathname, url, body, req) {
     return json({ ok: true });
   }
 
-  // ---- 消费记录（全局）----
-  // 跨全部持卡返回消费明细，供「消费记录」页统一呈现（含邮箱同步来源）。
-  // 在册金额记录才返回：count 型是「补录笔数」，没有金额，不属于消费流水。
+  // ---- 流水记录（全局）----
+  // 跨全部持卡返回消费 + 退款明细，供「消费记录」页统一呈现（含邮箱同步来源）。
+  // count 型是「补录笔数」，没有金额，不属于流水。
   if (pathname === '/api/consumptions' && method === 'GET') {
     const scope = url.searchParams.get('scope') || 'all';
     const source = url.searchParams.get('source') || 'all';
+    const typeFilter = url.searchParams.get('type') || 'all';
     const cardId = url.searchParams.get('myCardId') || '';
+    // 日期区间按 YYYY-MM-DD 字符串比较（消费记录的 date 本身就是 ISO 日期）；非法格式直接忽略。
+    const dateFromRaw = String(url.searchParams.get('dateFrom') || '').trim();
+    const dateToRaw = String(url.searchParams.get('dateTo') || '').trim();
+    const dateFrom = /^\d{4}-\d{2}-\d{2}$/.test(dateFromRaw) ? dateFromRaw : '';
+    const dateTo = /^\d{4}-\d{2}-\d{2}$/.test(dateToRaw) ? dateToRaw : '';
+    const bankFilter = String(url.searchParams.get('bank') || '').trim();
     const now2 = new Date();
     // 展示口径：带银行+尾号的导入记录以身份标签为准，不再信任可能过期的 myCardId。
     // 这样即使回填还没跑，界面也不会把广发账单显示成浦发卡。
@@ -1425,13 +1444,19 @@ async function handle(method, pathname, url, body, req) {
       if (b && t.length === 4) return cardByIdentity.get(b + '|' + t) || null;
       return cardById.get(r.myCardId) || null;
     };
-    let recs = getConsumptions().filter((r) => r.type === 'amount');
+    // 老数据没有 type 字段，按消费处理；退款以 type='refund' 单独标记
+    let recs = getConsumptions().filter((r) => !r.type || r.type === 'amount' || r.type === 'refund');
+    if (typeFilter === 'amount' || typeFilter === 'refund') {
+      recs = recs.filter((r) => (r.type || 'amount') === typeFilter);
+    }
     if (cardId) recs = recs.filter((r) => (cardOf(r) || {}).id === cardId);
     if (source === 'mail') recs = recs.filter((r) => r.source === 'mail');
     else if (source === 'file') recs = recs.filter((r) => r.source === 'file');
     else if (source === 'manual') recs = recs.filter((r) => r.source !== 'mail' && r.source !== 'file');
     if (scope === 'month') recs = recs.filter((r) => r.date >= U.toDateStr(new Date(now2.getFullYear(), now2.getMonth(), 1)));
     else if (scope === 'year') recs = recs.filter((r) => r.date >= U.toDateStr(new Date(now2.getFullYear(), 0, 1)));
+    if (dateFrom) recs = recs.filter((r) => String(r.date || '') >= dateFrom);
+    if (dateTo) recs = recs.filter((r) => String(r.date || '') <= dateTo);
     // 附带持卡名/银行：前端不必再按 myCardId 回查 state.mycards
     const rows = recs.map((r) => {
       const m = cardOf(r) || {};
@@ -1441,25 +1466,36 @@ async function handle(method, pathname, url, body, req) {
         bank: r.bank || m.bank || '',
       });
     });
-    rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (a.createdAt < b.createdAt ? 1 : -1)));
+    // 银行筛选放在映射之后：按展示银行匹配（记录银行优先，回退持卡银行），
+    // 否则「记录没写 bank 但持卡表有」的流水会被漏掉。
+    const filtered = bankFilter ? rows.filter((r) => r.bank === bankFilter) : rows;
+    filtered.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (a.createdAt < b.createdAt ? 1 : -1)));
     // 分页只在显式传 pageSize 时生效：老调用方（含测试）仍拿全量，避免破坏契约。
     // total/count/mailCount 一律按「筛选后的全量」算，不能随当前页波动。
     const pageNum = Number.parseInt(url.searchParams.get('page') || '1', 10);
     const sizeNum = Number.parseInt(url.searchParams.get('pageSize') || '0', 10);
     const page = Number.isFinite(pageNum) && pageNum > 0 ? pageNum : 1;
     const pageSize = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.min(500, sizeNum) : 0;
-    const count = rows.length;
-    const total = rows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
-    const mailCount = rows.filter((r) => r.source === 'mail').length;
-    let records = rows;
+    const count = filtered.length;
+    // 消费合计只统计消费，退款单独给合计 —— 混在一起会让「消费合计」失真
+    const spendRows = filtered.filter((r) => (r.type || 'amount') === 'amount');
+    const refundRows = filtered.filter((r) => r.type === 'refund');
+    const total = spendRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const refundTotal = refundRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const mailCount = filtered.filter((r) => r.source === 'mail').length;
+    let records = filtered;
     let totalPages = 1;
     let currentPage = 1;
     if (pageSize) {
       totalPages = Math.max(1, Math.ceil(count / pageSize));
       currentPage = Math.min(page, totalPages);
-      records = rows.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+      records = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
     }
-    return json({ records, total, count, mailCount, page: currentPage, pageSize, totalPages });
+    return json({
+      records, total, refundTotal,
+      count, spendCount: spendRows.length, refundCount: refundRows.length,
+      mailCount, page: currentPage, pageSize, totalPages,
+    });
   }
 
   // ---- 账单文件导入（消费记录页）----

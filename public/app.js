@@ -179,7 +179,11 @@ const state = {
   // 消费记录页筛选
   consumptionScope: 'all',
   consumptionSource: 'all',
+  consumptionType: 'all',
   consumptionCard: '',
+  consumptionBank: '',
+  consumptionDateFrom: '',
+  consumptionDateTo: '',
   consumptionPage: 1,
   consumptionPageSize: 50,
   // 卡/票页筛选
@@ -596,11 +600,41 @@ function bindPageEvents() {
     const fileImportBtn = $('#btn-cons-import', app);
     if (fileImportBtn) fileImportBtn.addEventListener('click', openBillFileImportModal);
     const scopeSel = $('#cons-scope', app);
-    if (scopeSel) scopeSel.addEventListener('change', (e) => { state.consumptionScope = e.target.value; state.consumptionPage = 1; loadConsumptions(); });
+    if (scopeSel) scopeSel.addEventListener('change', (e) => {
+      state.consumptionScope = e.target.value;
+      // 反向互斥：选了快捷范围就清空日期区间，避免两个时间条件叠加出空结果
+      if (e.target.value !== 'all') {
+        state.consumptionDateFrom = '';
+        state.consumptionDateTo = '';
+        const f = $('#cons-date-from', app); if (f) f.value = '';
+        const t = $('#cons-date-to', app); if (t) t.value = '';
+      }
+      state.consumptionPage = 1;
+      loadConsumptions();
+    });
     const sourceSel = $('#cons-source', app);
     if (sourceSel) sourceSel.addEventListener('change', (e) => { state.consumptionSource = e.target.value; state.consumptionPage = 1; loadConsumptions(); });
+    const typeSel = $('#cons-type', app);
+    if (typeSel) typeSel.addEventListener('change', (e) => { state.consumptionType = e.target.value; state.consumptionPage = 1; loadConsumptions(); });
     const cardSel = $('#cons-card', app);
     if (cardSel) cardSel.addEventListener('change', (e) => { state.consumptionCard = e.target.value; state.consumptionPage = 1; loadConsumptions(); });
+    const bankSel = $('#cons-bank', app);
+    if (bankSel) bankSel.addEventListener('change', (e) => { state.consumptionBank = e.target.value; state.consumptionPage = 1; loadConsumptions(); });
+    // 日期区间与「本月/本年」快捷范围互斥：填了区间就把 scope 归位，避免两个时间条件叠加让人困惑。
+    const onDateChange = (key) => (e) => {
+      state[key] = e.target.value;
+      if (state.consumptionDateFrom || state.consumptionDateTo) {
+        state.consumptionScope = 'all';
+        const scopeSel = $('#cons-scope', app);
+        if (scopeSel) scopeSel.value = 'all';
+      }
+      state.consumptionPage = 1;
+      loadConsumptions();
+    };
+    const fromInput = $('#cons-date-from', app);
+    if (fromInput) fromInput.addEventListener('change', onDateChange('consumptionDateFrom'));
+    const toInput = $('#cons-date-to', app);
+    if (toInput) toInput.addEventListener('change', onDateChange('consumptionDateTo'));
     const refreshBtn = $('#btn-cons-refresh', app);
     if (refreshBtn) refreshBtn.addEventListener('click', () => loadConsumptions());
     loadConsumptions();
@@ -2827,7 +2861,14 @@ function renderConsumptions() {
   const cards = state.myCards || [];
   const cardOpts = '<option value="">全部持卡</option>' + cards.map((m) =>
     option2(m.id, (m.alias || m.name || m.bank || m.id), state.consumptionCard)).join('');
-  return '<div class="page-desc">全部消费明细：每笔账单明细独立成条，附银行标签、脱敏卡号（后 4 位）与来源邮件 UID，按日期倒序</div>' +
+  // 银行选项取「可导入银行 ∪ 我的持卡银行」：账单里的银行来自前者，手动记录可能只在持卡表里。
+  const bankNames = [...new Set(
+    (((state.meta && state.meta.billImportBanks) || []).concat(cards.map((m) => m.bank)))
+      .map((b) => String(b || '').trim()).filter(Boolean)
+  )];
+  const bankOpts = '<option value="">全部银行</option>' + bankNames.map((b) =>
+    option2(b, b, state.consumptionBank)).join('');
+  return '<div class="page-desc">全部流水明细：消费与退款逐笔展示（还款不计入），附银行标签、脱敏卡号（后 4 位）与来源，按日期倒序</div>' +
     '<div id="consumption-stats" class="stats"></div>' +
     '<div class="toolbar">' +
     '<select id="cons-scope" class="filter-select">' +
@@ -2835,11 +2876,20 @@ function renderConsumptions() {
     option2('month', '本月', state.consumptionScope) +
     option2('year', '本年', state.consumptionScope) +
     '</select>' +
+    '<input type="date" id="cons-date-from" class="filter-select filter-date" title="开始日期" value="' + esc(state.consumptionDateFrom) + '">' +
+    '<span class="date-range-sep">至</span>' +
+    '<input type="date" id="cons-date-to" class="filter-select filter-date" title="结束日期" value="' + esc(state.consumptionDateTo) + '">' +
+    '<select id="cons-bank" class="filter-select">' + bankOpts + '</select>' +
     '<select id="cons-source" class="filter-select">' +
     option2('all', '全部来源', state.consumptionSource) +
     option2('mail', '邮箱同步', state.consumptionSource) +
     option2('file', '文件导入', state.consumptionSource) +
     option2('manual', '手动记录', state.consumptionSource) +
+    '</select>' +
+    '<select id="cons-type" class="filter-select">' +
+    option2('all', '全部类型', state.consumptionType) +
+    option2('amount', '仅消费', state.consumptionType) +
+    option2('refund', '仅退款', state.consumptionType) +
     '</select>' +
     '<select id="cons-card" class="filter-select">' + cardOpts + '</select>' +
     '<button class="btn" id="btn-cons-mail-sync">邮箱账单同步</button>' +
@@ -2855,7 +2905,11 @@ async function loadConsumptions() {
   const qs = new URLSearchParams({
     scope: state.consumptionScope,
     source: state.consumptionSource,
+    type: state.consumptionType,
     myCardId: state.consumptionCard,
+    bank: state.consumptionBank,
+    dateFrom: state.consumptionDateFrom,
+    dateTo: state.consumptionDateTo,
     page: String(state.consumptionPage),
     pageSize: String(state.consumptionPageSize),
   });
@@ -2867,8 +2921,9 @@ async function loadConsumptions() {
     const stats = $('#consumption-stats');
     if (stats) {
       stats.innerHTML =
-        statCard('消费笔数', fmtInt(data.count) + ' 笔', '当前筛选范围', false) +
-        statCard('消费合计', fmtMoney(data.total), '当前筛选范围', false) +
+        statCard('流水笔数', fmtInt(data.count) + ' 条', '消费 + 退款，不含还款', false) +
+        statCard('消费合计', fmtMoney(data.total), fmtInt(data.spendCount || 0) + ' 笔消费', false) +
+        statCard('退款合计', fmtMoney(data.refundTotal || 0), fmtInt(data.refundCount || 0) + ' 笔退款', false) +
         statCard('邮箱同步', fmtInt(data.mailCount || 0) + ' 笔', '来自账单邮件清洗', false);
     }
     const recs = data.records || [];
@@ -2887,10 +2942,14 @@ async function loadConsumptions() {
       [20, 50, 100].map((n) => option2(String(n), n + ' 条/页', String(state.consumptionPageSize))).join('') +
       '</select></div>';
     box.innerHTML = '<table class="record-table"><thead><tr>' +
-      '<th>日期</th><th>银行</th><th>卡号</th><th>持卡</th><th>渠道</th><th>分类</th><th>备注</th><th>来源</th>' +
+      '<th>日期</th><th>类型</th><th>银行</th><th>卡号</th><th>持卡</th><th>渠道</th><th>分类</th><th>备注</th><th>来源</th>' +
       '<th style="text-align:right">金额</th><th></th></tr></thead><tbody>' +
       recs.map((r) => {
         const mail = r.source === 'mail';
+        const isRefund = r.type === 'refund';
+        const typeLabel = isRefund
+          ? '<span class="badge badge-green">退款</span>'
+          : '<span class="badge badge-orange">消费</span>';
         const bankLabel = r.bank
           ? '<span class="badge badge-purple">' + esc(r.bank) + '</span>'
           : '<span style="color:var(--text-3)">—</span>';
@@ -2905,6 +2964,7 @@ async function loadConsumptions() {
             : '<span class="badge badge-default">手动</span>';
         return '<tr>' +
           '<td>' + esc(r.date) + '</td>' +
+          '<td>' + typeLabel + '</td>' +
           '<td>' + bankLabel + '</td>' +
           '<td>' + cardLabel + '</td>' +
           '<td>' + esc(r.cardName || '—') + '</td>' +
@@ -2912,7 +2972,7 @@ async function loadConsumptions() {
           '<td>' + esc(r.category || '其他') + '</td>' +
           '<td>' + esc(r.note || '') + '</td>' +
           '<td>' + sourceLabel + '</td>' +
-          '<td class="amount">' + fmtMoney(r.amount) + '</td>' +
+          '<td class="amount">' + (isRefund ? '+' : '') + fmtMoney(r.amount) + '</td>' +
           '<td class="row-del"><button class="link-btn danger" data-cons-del="' + esc(r.id) + '" data-cons-card="' + esc(r.myCardId) + '" title="删除这条记录">删</button></td>' +
           '</tr>';
       }).join('') + '</tbody></table>' + pagerHtml;

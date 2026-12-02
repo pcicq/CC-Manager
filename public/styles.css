@@ -355,6 +355,10 @@ input, select, textarea { font-family: inherit; font-size: 14px; }
   background: var(--surface); color: var(--text); outline: none; font-size: 13px;
 }
 .filter-select:focus { border-color: var(--gold); }
+/* 原生日期控件的日历图标随主题切换，避免暗色下是白底黑字 */
+.filter-date { color-scheme: light; }
+[data-theme="dark"] .filter-date { color-scheme: dark; }
+.date-range-sep { color: var(--text-3); font-size: 13px; }
 
 /* 权益编辑行 */
 .benefit-row { display: grid; grid-template-columns: 1.2fr 1fr 66px 96px 118px 30px; gap: 8px; margin-bottom: 8px; align-items: center; }

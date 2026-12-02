@@ -78,6 +78,13 @@ function stopServer(child) {
 }
 
 // —— 构造一份合理的备份 ——
+// monthSpend 只统计当月。消费日期若写死某月，跨月后测试必然失败（2026-12 就踩到了）。
+// 用当月 1 号，让断言在任何月份都成立。
+function thisMonthDay1() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-01';
+}
+
 function makeBackup(over) {
   return Object.assign({
     schema: 'cc-manager-backup',
@@ -99,8 +106,8 @@ function makeBackup(over) {
       assetWaived: false, assetWaivedDate: null, billGroupId: '', createdAt: '2026-01-01T00:00:00.000Z',
     }],
     consumptions: [{
-      id: 'cons-1', myCardId: 'mc-1', type: 'amount', date: '2026-10-01',
-      amount: 1234.5, count: 0, channel: '微信支付', category: '餐饮', note: '测试', createdAt: '2026-10-01T00:00:00.000Z',
+      id: 'cons-1', myCardId: 'mc-1', type: 'amount', date: thisMonthDay1(),
+      amount: 1234.5, count: 0, channel: '微信支付', category: '餐饮', note: '测试', createdAt: thisMonthDay1() + 'T00:00:00.000Z',
     }],
     benefitRecords: [{
       id: 'br-1', myCardId: 'mc-1', idx: 0, bid: 'ben-1', type: 'usage',

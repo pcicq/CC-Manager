@@ -2,7 +2,7 @@
 
 /* 账单邮件同步：QQ 邮箱 → 账单数据（bills）+ 消费明细（consumptions）
  *
- * 链路：IMAP 拉未读邮件 → 识别账单邮件 → 解析 → 匹配持卡 → 写库
+ * 链路：IMAP 拉未读邮件 → 识别账单邮件 → 解析 → 匹配持卡 → 写库（消费 + 退款流水）
  *
  * 幂等是本模块的核心约束：
  *   邮件用 UID 标识，UID 在同一邮箱内稳定不变（序号会漂移，UID 不会）。
@@ -312,29 +312,39 @@ function applyParsed(store, parsed, matched, opts) {
     actions.push({ type: 'bill', status: 'created', month: rec.month, amount: rec.amount, dueDate: rec.dueDate });
   }
 
-  // ② 消费明细（幂等：按 日期+金额+摘要 判重）
+  // ② 流水明细（幂等：按 类型+日期+金额+摘要 判重）
   // 清洗后入库：去噪备注 + 推断渠道/分类 + 标记来源，供「消费记录」页统一呈现。
-  // 退款/还款不是消费，直接过滤，不进消费记录。
-  const txns = (parsed.txns || []).filter((t) => !t.refund).map((t) => mb.cleanMailTxn(t, bankTag));
+  // 退款进流水（type='refund'）；还款是归还欠款，不是消费也不是退款，直接排除不统计。
+  // 解析器统一用 refund 标记逆向交易，这里按原始摘要二次区分退款与还款。
+  const REPAY_WORDS = /还款|转账|存入|扣款|自助终端/;
+  const txns = [];
+  let repayments = 0;
+  for (const t of (parsed.txns || [])) {
+    const raw = String((t && t.desc) || '');
+    if (t && t.refund && REPAY_WORDS.test(raw)) { repayments++; continue; }
+    txns.push(Object.assign(mb.cleanMailTxn(t, bankTag), { refund: !!(t && t.refund) }));
+  }
   if (txns.length) {
     const cons = store.readArray('consumptions');
-    let added = 0, skipped = 0;
+    let added = 0, refunds = 0, skipped = 0;
     for (const t of txns) {
+      const type = t.refund ? 'refund' : 'amount';
       // 判重用完整摘要而非前缀：前缀匹配会把「星巴克咖啡」和「星巴克咖啡店」当成同一笔，
       // 空摘要时 indexOf('') 恒为 0 更会误杀所有明细 —— 与「一条明细一条记录」冲突。
+      // 类型也要进判重键：同日同额同摘要的消费与退款是两笔，不能互相吞掉。
       const noteKey = String(t.note || '').replace(/\s+/g, ' ').trim();
       const sameCard = myCardId
         ? (c) => c.myCardId === myCardId
         : (c) => !c.myCardId
           && (!bankTag || String(c.bank || '') === bankTag)
           && (!cardTail || String(c.cardTail || '').slice(-4) === cardTail);
-      const dup = cons.some((c) => sameCard(c) && c.date === t.date
+      const dup = cons.some((c) => sameCard(c) && (c.type || 'amount') === type && c.date === t.date
         && Math.abs(Number(c.amount) - Number(t.amount)) < 0.005
         && String(c.note || '').replace(/\s+/g, ' ').trim() === noteKey);
       if (dup) { skipped++; continue; }
       if (!o.dryRun) {
         cons.push({
-          id: U.uid(), myCardId: myCardId, date: t.date, type: 'amount',
+          id: U.uid(), myCardId: myCardId, date: t.date, type,
           amount: Math.round(Number(t.amount) * 100) / 100,
           channel: t.channel, category: t.category,
           note: t.note, source,
@@ -343,9 +353,13 @@ function applyParsed(store, parsed, matched, opts) {
         });
       }
       added++;
+      if (type === 'refund') refunds++;
     }
     if (!o.dryRun && added) store.write('consumptions', cons);
-    actions.push({ type: 'consumptions', status: added ? 'created' : 'skipped', added, skipped, total: txns.length });
+    actions.push({
+      type: 'consumptions', status: added ? 'created' : 'skipped',
+      added, refunds, repayments, skipped, total: txns.length,
+    });
   }
 
   return actions;

@@ -4,7 +4,7 @@ services:
       context: .
       # 基础镜像可覆盖：国内/受限网络拉不动 Docker Hub 时，
       # 用 BASE_IMAGE=<你的TCR仓库>/node:24-alpine 指向自己的镜像仓库。
-      # 同步多架构镜像见 DEPLOY-CHECKLIST.md「镜像仓库方案」。
+      # 同步多架构镜像用 docker buildx imagetools create 保留 amd64 + arm64。
       args:
         BASE_IMAGE: ${BASE_IMAGE:-node:24-alpine}
     image: cc-manager:1.4.6

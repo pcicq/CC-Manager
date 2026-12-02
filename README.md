@@ -35,15 +35,14 @@ docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --rest
 
 ## 部署形态
 
-| 你的环境 | 看哪份文档 |
+| 你的环境 | 方式 |
 |---|---|
-| **1Panel 面板**（Linux 服务器） | [`DEPLOY-1PANEL.md`](DEPLOY-1PANEL.md) — 面板操作步骤、编排 YAML、反代与 HTTPS |
-| **群晖 NAS**（Synology DSM） | [`DEPLOY-SYNOLOGY.md`](DEPLOY-SYNOLOGY.md) — DSM 图形界面操作 |
-| 纯命令行 / 其他 | `docker compose up -d --build` 即可 |
+| 命令行 / Docker Compose | `docker compose up -d --build` 即可 |
+| 1Panel 面板（Linux 服务器） | 面板中新建 Compose 项目，填入 `docker-compose.yml` |
+| 群晖 NAS（Synology DSM） | Container Manager 中新建项目，源码与 `docker-compose.yml` 同层 |
 
 > 拉不动 Docker Hub 时（国内网络常见）：基础镜像可通过 `BASE_IMAGE` 指向自己的镜像仓库，
-> 无需改 Dockerfile —— 见 `DEPLOY-CHECKLIST.md`「拉不动 Docker Hub 时：用镜像仓库」。
-> 同步时务必用 `docker buildx imagetools create` 保留多架构（amd64 + arm64），
+> 无需改 Dockerfile。同步时务必用 `docker buildx imagetools create` 保留多架构（amd64 + arm64），
 > `pull + push` 只会推当前架构，另一台 NAS 会报 `no matching manifest`。
 
 本项目以 Docker 容器形态部署（**Node.js 24 容器**），数据落在 Docker 命名卷中：
@@ -55,18 +54,6 @@ docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --rest
 | 定时提醒 | 容器常驻进程轮询 |
 | 访问控制 | 未设 AUTH_TOKEN 时仅回环 |
 | 数据位置 | 自己机器/NAS 的卷 |
-
-## 在群晖 NAS 上部署
-
-完整步骤见 **[DEPLOY-SYNOLOGY.md](DEPLOY-SYNOLOGY.md)**（Container Manager 图形界面 / SSH 两种方式、
-目录与权限避坑、备份升级、离线导入镜像、公网访问安全提示）。
-
-要点速览：
-
-1. Container Manager（套件中心安装）→ 建目录 `/volume1/docker/cc-manager`
-2. 上传源码（`Dockerfile`、`docker-compose.yml`、`server/`、`public/` 必须在**同一层**）→ 新建「项目」
-3. 粘贴本项目 `docker-compose.yml` 内容 → 验证 → 创建并启动 → 访问 `http://群晖IP:3000`
-4. 若改用「绑定目录挂载」，**必须** `chown -R 1000:1000` 数据目录（容器内以非 root 的 node 用户运行）
 
 ## 功能一览（与原版对照）
 

@@ -67,7 +67,7 @@ sync_version_refs() {
     "
   fi
   # 文档：覆盖镜像 tag、tar 文件名、health 输出里的版本号、标签说明
-  for f in README.md DEPLOY-1PANEL.md DEPLOY-CHECKLIST.md DEPLOY-SYNOLOGY.md; do
+  for f in README.md; do
     [ -f "$f" ] || continue
     node -e "
       const fs=require('fs');

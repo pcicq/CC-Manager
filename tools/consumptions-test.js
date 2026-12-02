@@ -80,6 +80,19 @@ function makeDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'cons-')); }
 
     const month = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?scope=month'), {});
     check('scope=month 排除去年记录', month.body.count === 2, String(month.body.count));
+
+    // 分页：显式 pageSize 才切片；统计仍是筛选后全量
+    const p1 = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?page=1&pageSize=2'), {});
+    check('第 1 页只返回 2 条', p1.body.records.length === 2 && p1.body.page === 1, JSON.stringify({ n: p1.body.records.length, page: p1.body.page }));
+    check('分页统计仍为全量', p1.body.count === 3 && p1.body.total === 150 && p1.body.mailCount === 2, JSON.stringify({ c: p1.body.count, t: p1.body.total, m: p1.body.mailCount }));
+    check('总页数正确', p1.body.totalPages === 2, String(p1.body.totalPages));
+    const p2 = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?page=2&pageSize=2'), {});
+    check('第 2 页返回剩余 1 条', p2.body.records.length === 1 && p2.body.page === 2, JSON.stringify({ n: p2.body.records.length, page: p2.body.page }));
+    check('相邻页不重复', p2.body.records[0] && !p1.body.records.some((r) => r.id === p2.body.records[0].id), JSON.stringify(p2.body.records));
+    const pOver = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?page=99&pageSize=2'), {});
+    check('越界页码收敛到末页', pOver.body.page === 2 && pOver.body.records.length === 1, JSON.stringify({ page: pOver.body.page, n: pOver.body.records.length }));
+    const legacy = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions?pageSize=0'), {});
+    check('pageSize=0 保持全量（兼容老调用）', legacy.body.records.length === 3 && legacy.body.pageSize === 0, JSON.stringify({ n: legacy.body.records.length, size: legacy.body.pageSize }));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
@@ -113,6 +126,9 @@ function makeDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'cons-')); }
     const got = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions'), {});
     check('接口银行标签用记录值而非持卡表', got.body.records.every((r) => r.bank === '中国银行'),
       JSON.stringify(got.body.records.map((r) => r.bank)));
+    // 身份标签（中国银行 3305）与传入的 matched（招商卡）冲突时，以身份为准，持卡栏留空
+    check('冲突归属不再显示为错误持卡', got.body.records.every((r) => r.cardName === '' && r.myCardId === ''),
+      JSON.stringify(got.body.records.map((r) => ({ cardName: r.cardName, myCardId: r.myCardId }))));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 

@@ -56,6 +56,7 @@ CC-Manager 是信用卡管理工具（Docker 版）：卡种数据库 + 我的�
 - 新增银行账单版式：在 `server/mailbill.js` 的 `BILL_TEMPLATES` 注册表加一条模板（发件人正则 + 版式特征 + 解析入口 + 专属清洗），不改解析/清洗骨架；模板须「发件人+版式」双命中才生效，否则回退通用解析
 - 清洗消费明细按银行走 `cleanerForBank(bank)`：银行特有噪声（如招行 CN/商家序号、中行页码）放模板 `clean`，各银行共有噪声（卡尾/页码通用形态）保留在 `cleanMailTxn` 通用层
 - 新增 PDF 版式：在 `server/pdftext.js` 补充解码分支，并用真实样本补测试
-- 消费记录页「导入账单文件」复用邮件解析与 `applyParsed()`，只在 `routes.js` 加薄接口，不另写解析链路；用户选的银行必须覆盖自动推断，且匹配持卡银行必须一致（`matchMyCard()` 的「仅一张持卡」兜底在这里不适用）
+- 消费记录页「导入账单文件」复用邮件解析与 `applyParsed()`，只在 `routes.js` 加薄接口，不另写解析链路；用户选的银行必须覆盖自动推断，且银行+后四位必须双命中；匹配不到允许先入库（持卡栏留空），新增/编辑/导入持卡后由 `mailimport.relinkRecords()` 自动回填。全链路禁止「仅一张持卡」兜底，否则会把所有银行的账单挂到同一张卡
 - 新增可导入银行：同步更新 `BILL_IMPORT_BANKS` 与 `/api/meta` 的 `billImportBanks`；如需专用解析，再在 `BILL_TEMPLATES` 注册并补 `sampleFrom`（文件导入没有真实发件人）
+- `/api/consumptions` 的 `page/pageSize` 是可选参数：缺省仍返回全量（兼容老调用），显式 `pageSize` 才切片；`total/count/mailCount` 始终按筛选后全量算，不能随当前页波动
 - 长期不用的临时脚本不要留在 `tools/`

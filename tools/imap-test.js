@@ -343,6 +343,54 @@ function buildMail(opts) {
     } finally { await srv.close(); }
   }
 
+  // ---- 超时保护：服务器不回数据时不能永久挂起 ----
+  {
+    console.log('=== 1z. 服务器不回欢迎语 → 连接超时 ===');
+    const net = require('net');
+    const conns = [];
+    const hang = net.createServer((sock) => { conns.push(sock); /* 接受连接但一个字节都不回 */ });
+    await new Promise((r) => hang.listen(0, '127.0.0.1', r));
+    const t0 = Date.now();
+    try {
+      await imap.fetchUnseen({
+        host: '127.0.0.1', port: hang.address().port, user: 'u@qq.com', pass: 'code',
+        timeout: 300, secure: false,
+      });
+      check('不回欢迎语时抛错', false, '竟然成功了');
+    } catch (e) {
+      check('不回欢迎语时抛错', /超时|timeout/i.test(e.message), e.message);
+      check('超时及时返回（<2s）', Date.now() - t0 < 2000, (Date.now() - t0) + 'ms');
+    } finally {
+      conns.forEach((s) => s.destroy());
+      await new Promise((r) => hang.close(r));
+    }
+  }
+
+  {
+    console.log('=== 1za. 登录命令不回响应 → 读取超时 ===');
+    const net = require('net');
+    const conns = [];
+    const hang = net.createServer((sock) => {
+      conns.push(sock);
+      sock.write('* OK test ready\r\n'); // 欢迎语正常，之后静默
+    });
+    await new Promise((r) => hang.listen(0, '127.0.0.1', r));
+    const t0 = Date.now();
+    try {
+      await imap.fetchUnseen({
+        host: '127.0.0.1', port: hang.address().port, user: 'u@qq.com', pass: 'code',
+        timeout: 300, secure: false,
+      });
+      check('命令无响应时抛错', false, '竟然成功了');
+    } catch (e) {
+      check('命令无响应时抛错', /超时|timeout/i.test(e.message), e.message);
+      check('超时及时返回（<2s）', Date.now() - t0 < 2000, (Date.now() - t0) + 'ms');
+    } finally {
+      conns.forEach((s) => s.destroy());
+      await new Promise((r) => hang.close(r));
+    }
+  }
+
   console.log('');
   console.log('========================================');
   console.log('结果: 通过 ' + passed + ' / 失败 ' + failed);

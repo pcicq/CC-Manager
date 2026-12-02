@@ -11,12 +11,40 @@
  *   另有一层「账单唯一性」兜底：同一持卡 + 同一出账月份只允许一条账单
  *   （与 POST /api/bills 的校验口径一致），避免解析差异导致重复账单。
  *
- * 持卡匹配：优先用邮件里的卡号尾号；无尾号时退回「银行 + 卡种名关键词」。
+ * 持卡匹配：必须「银行 + 卡号后四位」同时命中；匹配不到时允许先入库，
+ * 保留 bank/cardTail 作为待关联身份，新增对应持卡后自动回填。
+ * 禁止「仅一张持卡就归过去」的兜底 —— 那会把所有银行的账单挂到同一张卡。
  */
 
 const imap = require('./imap');
 const mb = require('./mailbill');
 const U = require('./util');
+
+/* 同步进度：单进程内存状态，仅供前端轮询展示。
+ * 为什么不放 state 文件：进度是秒级易变的瞬时值，落盘只会制造无谓 IO；
+ * 容器重启后归零也无害（前端只在同步进行中轮询）。 */
+const progress = {
+  active: false,
+  phase: '',
+  detail: '',
+  percent: 0,
+  at: 0,
+};
+function setProgress(phase, detail, percent) {
+  progress.phase = String(phase || '');
+  progress.detail = String(detail || '');
+  progress.percent = Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : progress.percent;
+  progress.at = Date.now();
+}
+function getProgress() {
+  return {
+    active: progress.active,
+    phase: progress.phase,
+    detail: progress.detail,
+    percent: progress.percent,
+    at: progress.at,
+  };
+}
 
 /* ---------- 配置 ---------- */
 
@@ -166,57 +194,67 @@ function saveState(dataDir, state) {
 
 /* ---------- 持卡匹配 ---------- */
 
+/* 持卡身份标签：银行 + 卡号后四位。
+ * 我的持卡字段是 last4，历史测试数据/旧记录里还可能叫 cardTail 或 cardNo，
+ * 三种都认，否则真实库里的 last4 永远匹配不上，最后落到「仅一张」兜底。 */
+function cardTailOf(m) {
+  const raw = m && (m.last4 || m.cardTail || m.cardNo);
+  return String(raw || '').replace(/\D/g, '').slice(-4);
+}
+
+function bankOf(m) {
+  return String((m && m.bank) || '').trim();
+}
+
+function identityKey(bank, tail) {
+  return String(bank || '').trim() + '|' + String(tail || '').slice(-4);
+}
+
+/* 按「银行 + 后四位」找持卡。返回卡对象或 null。
+ * 只有身份两项齐全时才查；缺一项就别猜，宁可留空等后续补。 */
+function findCardByBankTail(myCards, bank, tail) {
+  const b = String(bank || '').trim();
+  const t = String(tail || '').replace(/\D/g, '').slice(-4);
+  if (!b || t.length !== 4 || !Array.isArray(myCards)) return null;
+  const key = identityKey(b, t);
+  return myCards.find((m) => identityKey(bankOf(m), cardTailOf(m)) === key) || null;
+}
+
 /* 从持卡列表里找出与邮件对应的卡。
- * 优先级：尾号 + 银行双条件 → 银行唯一 → 仅一张持卡。
- *
- * 关键：尾号在不同银行间**可能重复**（两家银行都有尾号 1234 的卡很常见）。
- * 因此尾号命中后必须校验银行 —— 银行已知且与持卡不符时，不算匹配。
- * 否则会把招行账单挂到交行的卡上，账单数据直接错卡。
+ * 优先级：银行 + 后四位 → 后四位（银行未知）→ 银行唯一（后四位缺失）。
+ * 不再有「仅一张持卡」兜底 —— 那正是把所有账单挂到同一张卡的根因。
  *
  * 返回 {card, reason} 或 null。
  */
 function matchMyCard(myCards, parsed) {
-  if (!myCards.length) return null;
+  if (!Array.isArray(myCards) || !myCards.length) return null;
 
   const bank = String(parsed.bank || '').trim();
-  const tail = String(parsed.cardTail || '').trim();
-  const tailOf = (m) => String(m.cardTail || '').slice(-4) || String(m.cardNo || '').slice(-4);
+  const tail = String(parsed.cardTail || '').replace(/\D/g, '').slice(-4);
+  const subject = String(parsed.subject || '');
 
-  // ① 尾号匹配（银行已知时要求银行也一致；银行未知则仅凭尾号）
-  if (tail) {
-    const tailHits = myCards.filter((m) => tailOf(m) === tail);
-    if (tailHits.length) {
-      if (!bank) {
-        return { card: tailHits[0], reason: '卡号尾号 ' + tail + '（邮件未识别银行）' };
-      }
-      // 银行一致的那张才算命中
-      const sameBank = tailHits.filter((m) => m.bank === bank);
-      if (sameBank.length === 1) return { card: sameBank[0], reason: '卡号尾号 + 银行匹配' };
-      if (sameBank.length > 1) {
-        // 同银行同尾号多张（罕见）→ 用主题里的卡名关键词缩小
-        const subject = String(parsed.subject || '');
-        const hit = sameBank.find((m) => m.name && subject.indexOf(String(m.name).slice(0, 4)) >= 0);
-        if (hit) return { card: hit, reason: '卡号尾号 + 银行 + 卡名匹配' };
-      }
-      // 尾号相同但银行不符 → 明确不匹配
-      return null;
-    }
+  // ① 银行 + 后四位双命中（唯一可信口径）
+  if (bank && tail.length === 4) {
+    const hit = findCardByBankTail(myCards, bank, tail);
+    return hit ? { card: hit, reason: '银行 + 卡号后四位匹配' } : null;
   }
 
-  // ② 银行匹配（银行名相同 → 若唯一则直接命中）
+  // ② 只有尾号：不同银行尾号可能重复，命中多张时不能默认选第一张
+  if (tail.length === 4) {
+    const tailHits = myCards.filter((m) => cardTailOf(m) === tail);
+    if (tailHits.length === 1) return { card: tailHits[0], reason: '卡号后四位 ' + tail + '（银行未识别）' };
+    if (tailHits.length > 1) {
+      const byName = tailHits.find((m) => m.name && subject.indexOf(String(m.name).slice(0, 4)) >= 0);
+      if (byName) return { card: byName, reason: '卡号后四位 + 卡名匹配' };
+    }
+    return null;
+  }
+
+  // ③ 只有银行：仅当该银行在持卡里唯一时才认，绝不跨银行兜底
   if (bank) {
-    const sameBank = myCards.filter((m) => m.bank === bank);
+    const sameBank = myCards.filter((m) => bankOf(m) === bank);
     if (sameBank.length === 1) return { card: sameBank[0], reason: '银行唯一匹配（' + bank + '）' };
-    if (sameBank.length > 1) {
-      // 多张同银行卡：用邮件主题里的卡名关键词缩小范围
-      const subject = String(parsed.subject || '');
-      const hit = sameBank.find((m) => m.name && subject.indexOf(String(m.name).slice(0, 4)) >= 0);
-      if (hit) return { card: hit, reason: '银行+卡名关键词匹配' };
-    }
   }
-
-  // ③ 全部持卡只有一张 → 直接用（个人自用场景常见）
-  if (myCards.length === 1) return { card: myCards[0], reason: '仅一张持卡' };
 
   return null;
 }
@@ -230,7 +268,9 @@ function matchMyCard(myCards, parsed) {
 function applyParsed(store, parsed, matched, opts) {
   const o = opts || {};
   const actions = [];
-  const myCardId = matched.card.id;
+  // matched=null 是正常路径：账单先按银行+尾号入库，持卡栏留空，后续加卡自动回填。
+  const matchedCard = matched && matched.card ? matched.card : null;
+  const myCardId = matchedCard ? matchedCard.id : '';
   // 来源区分：邮箱同步 source='mail'；消费记录页上传账单文件 source='file'。
   // 两者共用同一条入库链路，但溯源信息不同（邮件记 UID，文件记文件名）。
   const source = o.source || 'mail';
@@ -238,15 +278,19 @@ function applyParsed(store, parsed, matched, opts) {
   const sourceLabel = source === 'file' ? '文件导入：' : '邮件导入：';
   // 消费明细的闭环标签：银行 + 脱敏卡号 + 来源邮件 UID。
   // 卡号只留后 4 位（不存完整卡号），既能对账又不增加泄露面。
-  const bankTag = String(parsed.bank || matched.card.bank || '').trim();
-  const cardTail = String(parsed.cardTail || matched.card.cardTail || matched.card.cardNo || '').slice(-4);
+  const bankTag = String(parsed.bank || bankOf(matchedCard) || '').trim();
+  const cardTail = String(parsed.cardTail || cardTailOf(matchedCard) || '').slice(-4);
   const mailUid = String(o.mailUid || '');
 
-  // ① 账单
+  // ① 账单（未关联时用银行+尾号+月份判重，避免不同银行的账单互相占位）
   const bills = store.readArray('bills');
-  const existingBill = bills.find((b) => b.myCardId === myCardId && b.month === parsed.month);
+  const existingBill = bills.find((b) => b.month === parsed.month && (
+    myCardId
+      ? b.myCardId === myCardId
+      : !b.myCardId && bankTag && cardTail && b.bank === bankTag && String(b.cardTail || '').slice(-4) === cardTail
+  ));
   if (existingBill) {
-    actions.push({ type: 'bill', status: 'skip', reason: '该卡 ' + parsed.month + ' 账单已存在（金额 ' + existingBill.amount + '）' });
+    actions.push({ type: 'bill', status: 'skip', reason: (myCardId ? '该卡 ' : '该银行+尾号 ') + parsed.month + ' 账单已存在（金额 ' + existingBill.amount + '）' });
   } else {
     const rec = {
       id: U.uid(),
@@ -254,6 +298,8 @@ function applyParsed(store, parsed, matched, opts) {
       month: parsed.month,
       amount: Math.round(Number(parsed.amount) * 100) / 100,
       dueDate: parsed.dueDate || '',
+      // 身份标签随账单落库：后续新增持卡时据此回填 myCardId
+      bank: bankTag, cardTail,
       paid: '未还',
       paidDate: '',
       note: sourceLabel + (parsed.bank || '') + ' ' + (sourceFile || parsed.subject || '').slice(0, 40),
@@ -277,10 +323,14 @@ function applyParsed(store, parsed, matched, opts) {
       // 判重用完整摘要而非前缀：前缀匹配会把「星巴克咖啡」和「星巴克咖啡店」当成同一笔，
       // 空摘要时 indexOf('') 恒为 0 更会误杀所有明细 —— 与「一条明细一条记录」冲突。
       const noteKey = String(t.note || '').replace(/\s+/g, ' ').trim();
-      const dup = cons.some((c) => c.myCardId === myCardId && c.date === t.date
+      const sameCard = myCardId
+        ? (c) => c.myCardId === myCardId
+        : (c) => !c.myCardId
+          && (!bankTag || String(c.bank || '') === bankTag)
+          && (!cardTail || String(c.cardTail || '').slice(-4) === cardTail);
+      const dup = cons.some((c) => sameCard(c) && c.date === t.date
         && Math.abs(Number(c.amount) - Number(t.amount)) < 0.005
-        && String(c.note || '').replace(/\s+/g, ' ').trim() === noteKey
-        && (!cardTail || String(c.cardTail || '') === cardTail));
+        && String(c.note || '').replace(/\s+/g, ' ').trim() === noteKey);
       if (dup) { skipped++; continue; }
       if (!o.dryRun) {
         cons.push({
@@ -301,6 +351,41 @@ function applyParsed(store, parsed, matched, opts) {
   return actions;
 }
 
+/* 按「银行 + 后四位」回填/纠正消费与账单的 myCardId。
+ * 两个触发点：新增/修改持卡后，以及服务启动迁移。
+ * 只动带身份标签的导入记录；手动记录没有 bank/cardTail，保持原归属不动。
+ * 身份找不到对应持卡时置空 —— 界面显示为空，比挂到错误卡片诚实。 */
+function relinkRecords(store) {
+  const myCards = store.readArray('mycards');
+  const byIdentity = new Map();
+  for (const m of myCards) {
+    const b = bankOf(m), t = cardTailOf(m);
+    if (b && t.length === 4) byIdentity.set(identityKey(b, t), m.id);
+  }
+
+  let consChanged = 0;
+  const cons = store.readArray('consumptions');
+  for (const r of cons) {
+    const b = String(r.bank || '').trim(), t = String(r.cardTail || '').slice(-4);
+    if (!b || t.length !== 4) continue;
+    const id = byIdentity.get(identityKey(b, t)) || '';
+    if (r.myCardId !== id) { r.myCardId = id; consChanged++; }
+  }
+  if (consChanged) store.write('consumptions', cons);
+
+  let billsChanged = 0;
+  const bills = store.readArray('bills');
+  for (const b of bills) {
+    const bank = String(b.bank || '').trim(), tail = String(b.cardTail || '').slice(-4);
+    if (!bank || tail.length !== 4) continue;
+    const id = byIdentity.get(identityKey(bank, tail)) || '';
+    if (b.myCardId !== id) { b.myCardId = id; billsChanged++; }
+  }
+  if (billsChanged) store.write('bills', bills);
+
+  return { consumptions: consChanged, bills: billsChanged };
+}
+
 /* ---------- 主流程 ---------- */
 
 /* 拉取并导入账单邮件。
@@ -312,9 +397,13 @@ async function syncBills(store, opts) {
   const o = opts || {};
   const cfg = loadConfig(store.dir);
   const out = { ok: false, scanned: 0, imported: 0, skipped: 0, failed: 0, results: [], error: '' };
+  progress.active = true;
+  progress.percent = 0;
+  setProgress('start', '准备同步…', 0);
 
   if (!cfg.configured) {
     out.error = '未配置邮箱（请在页面「账单同步」里填写 QQ 邮箱与授权码）';
+    progress.active = false;
     return out;
   }
 
@@ -345,12 +434,14 @@ async function syncBills(store, opts) {
       mailbox: cfg.mailbox,
       subjectKeyword: cfg.subjectKeyword,
       skipUids: skipUids,
+      onProgress: (phase, detail, percent) => setProgress(phase, detail, percent),
     });
     mails = r.mails || [];
     matched = r.matched || mails.length;
     filtered = r.filtered || [];
   } catch (e) {
     out.error = '邮箱连接失败：' + (e && e.message ? e.message : e);
+    progress.active = false;
     return out;
   }
 
@@ -384,8 +475,15 @@ async function syncBills(store, opts) {
     });
   }
 
-  for (const mail of (limit ? mails.slice(0, limit) : mails)) {
+  const todo = limit ? mails.slice(0, limit) : mails;
+  setProgress('parse', '正在解析 ' + todo.length + ' 封邮件…', 80);
+  let doneCount = 0;
+  for (const mail of todo) {
     const uidKey = String(mail.uid);
+    doneCount++;
+    if (doneCount % 5 === 0 || doneCount === todo.length) {
+      setProgress('parse', '正在解析邮件（' + doneCount + '/' + todo.length + '）', 80 + Math.round(15 * (doneCount / todo.length)));
+    }
 
     // 已处理过 → 跳过（幂等主防线）
     if (state.processed && state.processed[uidKey]) {
@@ -430,10 +528,10 @@ async function syncBills(store, opts) {
       continue;
     }
 
-    // 匹配持卡
+    // 匹配持卡：匹配不到但身份标签齐全的，照常入库、持卡栏留空，等加卡后回填。
     const matched = matchMyCard(myCards, parsed);
-    if (!matched) {
-      state.processed[uidKey] = { at: new Date().toISOString(), result: 'no-card', bank: parsed.bank, cardTail: parsed.cardTail };
+    if (!matched && !parsed.bank && !parsed.cardTail) {
+      state.processed[uidKey] = { at: new Date().toISOString(), result: 'no-card', reason: '邮件未给出银行与卡尾，无法建立待关联身份' };
       out.failed++;
       out.results.push({ uid: mail.uid, subject, status: 'no-card', bank: parsed.bank, cardTail: parsed.cardTail });
       continue;
@@ -444,13 +542,19 @@ async function syncBills(store, opts) {
       const actions = applyParsed(store, parsed, matched, { dryRun: !!o.dryRun, mailUid: mail.uid });
       state.processed[uidKey] = {
         at: new Date().toISOString(), result: 'ok', month: parsed.month,
-        amount: parsed.amount, myCardId: matched.card.id, subject,
+        amount: parsed.amount, myCardId: matched ? matched.card.id : '', subject,
+        pendingCard: !matched,
+        bank: parsed.bank, cardTail: parsed.cardTail,
         source: parsed.source || 'text', attachment: parsed.attachment || '',
       };
       out.imported++;
       out.results.push({
-        uid: mail.uid, subject, status: 'ok', card: matched.card.name || matched.card.bank,
-        matchReason: matched.reason, source: parsed.source || 'text',
+        uid: mail.uid, subject, status: 'ok',
+        card: matched ? (matched.card.alias || matched.card.name || matched.card.bank) : '待关联持卡',
+        matchReason: matched ? matched.reason : '银行 ' + (parsed.bank || '?') + ' / 尾号 ' + (parsed.cardTail || '?') + '，添加对应持卡后自动关联',
+        pendingCard: !matched,
+        bank: parsed.bank, cardTail: parsed.cardTail,
+        source: parsed.source || 'text',
         attachment: parsed.attachment || '', actions,
       });
     } catch (e) {
@@ -462,6 +566,8 @@ async function syncBills(store, opts) {
 
   if (!o.dryRun) saveState(store.dir, state);
   out.ok = true;
+  setProgress('done', '同步完成：导入 ' + out.imported + ' 封，跳过 ' + out.skipped + ' 封', 100);
+  progress.active = false;
   return out;
 }
 
@@ -481,7 +587,8 @@ async function runScheduledSync(store) {
 }
 
 module.exports = {
-  loadConfig, syncBills, listMailboxes, runScheduledSync, matchMyCard, applyParsed,
+  loadConfig, syncBills, listMailboxes, getProgress, runScheduledSync,
+  matchMyCard, findCardByBankTail, relinkRecords, applyParsed,
   loadState, saveState, statePath, BILL_SUBJECT_HINT,
   loadSavedConfig, saveSavedConfig, configPath,
 };

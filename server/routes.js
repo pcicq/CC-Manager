@@ -249,6 +249,17 @@ function init(s) {
   // 历史数据自愈：持卡上可能残留指向已删组的引用
   cleanBillGroups();
   migrateBenefitIds();
+  // 历史误归集（如仅一张持卡时把全部银行都挂过去）按银行+后四位纠正
+  relinkCardOwnership();
+}
+
+/* 新增/修改/导入持卡后，按「银行 + 卡号后四位」回填此前待关联的记录。
+ * 不做这件事的话，用户补卡后必须重新同步邮件才能在界面上看到正确持卡。 */
+function relinkCardOwnership() {
+  const r = mailimport.relinkRecords(store);
+  if (r.consumptions || r.bills) {
+    console.log(`[CC-Manager] 持卡关联已回填：消费 ${r.consumptions} 条、账单 ${r.bills} 条`);
+  }
 }
 
 // 一次性迁移：历史权益与权益记录此前只按索引归属，编辑时增删/重排会导致记录错配（B 继承 A 的历史）。
@@ -582,6 +593,7 @@ function matchRoute(method, pathname) {
     ['POST', /^\/api\/notify\/check$/],
     ['GET', /^\/api\/notify\/history$/],
     ['POST', /^\/api\/mails\/sync$/],
+    ['GET', /^\/api\/mails\/progress$/],
     ['GET', /^\/api\/mails\/status$/],
     ['GET', /^\/api\/mails\/config$/],
     ['PUT', /^\/api\/mails\/config$/],
@@ -1138,6 +1150,8 @@ async function handle(method, pathname, url, body, req) {
     }
     store.write('cards', cards);
     cleanBillGroups();
+    // 备份里可能带着待关联记录；恢复完按当前持卡身份再回填一次
+    relinkCardOwnership();
 
     return json({
       ok: true,
@@ -1253,7 +1267,10 @@ async function handle(method, pathname, url, body, req) {
     });
 
     if (added.length && cardTypesAdded) store.write('cards', cards);
-    if (added.length) store.write('mycards', myCards);
+    if (added.length) {
+      store.write('mycards', myCards);
+      relinkCardOwnership();
+    }
     return json({ added: added.length, skipped, errors, cardTypesAdded, total: myCards.length });
   }
   if (pathname === '/api/mycards' && method === 'GET') {
@@ -1309,6 +1326,7 @@ async function handle(method, pathname, url, body, req) {
     const myCards = getMyCards();
     myCards.push(mc);
     store.write('mycards', myCards);
+    relinkCardOwnership();
     return json(computeMyCard(mc, now), 201);
   }
   const mcMatch = pathname.match(/^\/api\/mycards\/([^/]+)$/);
@@ -1367,6 +1385,7 @@ async function handle(method, pathname, url, body, req) {
     }
     myCards[i] = updated;
     store.write('mycards', myCards);
+    relinkCardOwnership();
     return json(computeMyCard(updated, now));
   }
   if (mcMatch && method === 'DELETE') {
@@ -1377,6 +1396,8 @@ async function handle(method, pathname, url, body, req) {
     store.write('benefits', getBenefits().filter((r) => r.myCardId !== mcMatch[1]));
     // 删掉的是组内最后一张卡时，组本身已无意义（成员关系记在卡上，空组不会自动消失）
     cleanBillGroups();
+    // 账单不会随卡删除，清掉指向已删卡的 myCardId，界面不再显示「已删除持卡」
+    relinkCardOwnership();
     return json({ ok: true });
   }
 
@@ -1388,17 +1409,32 @@ async function handle(method, pathname, url, body, req) {
     const source = url.searchParams.get('source') || 'all';
     const cardId = url.searchParams.get('myCardId') || '';
     const now2 = new Date();
+    // 展示口径：带银行+尾号的导入记录以身份标签为准，不再信任可能过期的 myCardId。
+    // 这样即使回填还没跑，界面也不会把广发账单显示成浦发卡。
+    const myCards = getMyCards();
+    const cardById = new Map(myCards.map((m) => [m.id, m]));
+    const cardByIdentity = new Map();
+    for (const m of myCards) {
+      const b = String(m.bank || '').trim();
+      const t = String(m.last4 || m.cardTail || m.cardNo || '').replace(/\D/g, '').slice(-4);
+      if (b && t.length === 4) cardByIdentity.set(b + '|' + t, m);
+    }
+    const cardOf = (r) => {
+      const b = String(r.bank || '').trim();
+      const t = String(r.cardTail || '').slice(-4);
+      if (b && t.length === 4) return cardByIdentity.get(b + '|' + t) || null;
+      return cardById.get(r.myCardId) || null;
+    };
     let recs = getConsumptions().filter((r) => r.type === 'amount');
-    if (cardId) recs = recs.filter((r) => r.myCardId === cardId);
+    if (cardId) recs = recs.filter((r) => (cardOf(r) || {}).id === cardId);
     if (source === 'mail') recs = recs.filter((r) => r.source === 'mail');
     else if (source === 'file') recs = recs.filter((r) => r.source === 'file');
     else if (source === 'manual') recs = recs.filter((r) => r.source !== 'mail' && r.source !== 'file');
     if (scope === 'month') recs = recs.filter((r) => r.date >= U.toDateStr(new Date(now2.getFullYear(), now2.getMonth(), 1)));
     else if (scope === 'year') recs = recs.filter((r) => r.date >= U.toDateStr(new Date(now2.getFullYear(), 0, 1)));
     // 附带持卡名/银行：前端不必再按 myCardId 回查 state.mycards
-    const cardById = new Map(getMyCards().map((m) => [m.id, m]));
     const rows = recs.map((r) => {
-      const m = cardById.get(r.myCardId) || {};
+      const m = cardOf(r) || {};
       return Object.assign({}, r, {
         cardName: m.alias || m.name || '',
         // 邮件同步时写入的银行标签优先于持卡表（账单发件人更贴近真实交易银行）
@@ -1406,8 +1442,24 @@ async function handle(method, pathname, url, body, req) {
       });
     });
     rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (a.createdAt < b.createdAt ? 1 : -1)));
+    // 分页只在显式传 pageSize 时生效：老调用方（含测试）仍拿全量，避免破坏契约。
+    // total/count/mailCount 一律按「筛选后的全量」算，不能随当前页波动。
+    const pageNum = Number.parseInt(url.searchParams.get('page') || '1', 10);
+    const sizeNum = Number.parseInt(url.searchParams.get('pageSize') || '0', 10);
+    const page = Number.isFinite(pageNum) && pageNum > 0 ? pageNum : 1;
+    const pageSize = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.min(500, sizeNum) : 0;
+    const count = rows.length;
     const total = rows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
-    return json({ records: rows, total, count: rows.length });
+    const mailCount = rows.filter((r) => r.source === 'mail').length;
+    let records = rows;
+    let totalPages = 1;
+    let currentPage = 1;
+    if (pageSize) {
+      totalPages = Math.max(1, Math.ceil(count / pageSize));
+      currentPage = Math.min(page, totalPages);
+      records = rows.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+    }
+    return json({ records, total, count, mailCount, page: currentPage, pageSize, totalPages });
   }
 
   // ---- 账单文件导入（消费记录页）----
@@ -1454,12 +1506,10 @@ async function handle(method, pathname, url, body, req) {
     if (!parsed.ok) return err(parsed.reason || '账单解析失败：未识别到金额');
     if (!parsed.month) return err('未识别到账单月份');
 
-    const matched = mailimport.matchMyCard(getMyCards(), parsed);
-    // matchMyCard 有一条「仅一张持卡就直接用」的兜底，邮箱同步时可接受；
-    // 文件导入是用户显式选银行，绝不能把广发账单挂到仅有的交通银行卡上。
-    if (!matched || matched.card.bank !== bank) {
-      return err('「我的持卡」中没有匹配的 ' + bank + ' 信用卡，请先添加对应持卡');
-    }
+    let matched = mailimport.matchMyCard(getMyCards(), parsed);
+    // 用户显式选的银行优先；同名不同银行绝不跨行挂卡。
+    // 没匹配到也允许入库：保留银行+尾号，等用户补卡后自动关联，不再强制先建卡。
+    if (matched && String(matched.card.bank || '').trim() !== bank) matched = null;
 
     const dryRun = b.dryRun === true;
     const actions = mailimport.applyParsed(store, parsed, matched, {
@@ -1467,7 +1517,10 @@ async function handle(method, pathname, url, body, req) {
     });
     return json({
       ok: true, dryRun, bank, fileName,
-      matched: { id: matched.card.id, name: matched.card.alias || matched.card.name || '', reason: matched.reason },
+      matched: matched
+        ? { id: matched.card.id, name: matched.card.alias || matched.card.name || '', reason: matched.reason }
+        : null,
+      pendingCard: !matched,
       parsed: {
         amount: parsed.amount, month: parsed.month,
         dueDate: parsed.dueDate || '', cardTail: parsed.cardTail || '',
@@ -2352,6 +2405,10 @@ async function handle(method, pathname, url, body, req) {
     });
     if (!out.ok) return err(out.error || '账单同步失败');
     return json(out);
+  }
+  // 同步进度：前端轮询展示阶段与百分比（IMAP 等待期间事件循环空闲，接口可正常响应）
+  if (pathname === '/api/mails/progress' && method === 'GET') {
+    return json(mailimport.getProgress());
   }
   // 同步状态查询：配置是否就绪、已处理邮件数、最近处理结果
   if (pathname === '/api/mails/status' && method === 'GET') {

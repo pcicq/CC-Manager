@@ -381,6 +381,9 @@ input, select, textarea { font-family: inherit; font-size: 14px; }
 .db-actions .btn { margin-right: 6px; }
 
 /* ============ 明细 / 记录列表 ============ */
+/* 消费记录分页：翻页控件贴在表格下方，不抢占筛选工具栏 */
+.pager { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 12px 4px 2px; }
+.pager-info { color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
 .record-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .record-table th { text-align: left; font-size: 12px; color: var(--text-3); padding: 6px 8px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--surface); }
 .record-table td { padding: 7px 8px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }

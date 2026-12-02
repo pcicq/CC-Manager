@@ -403,12 +403,15 @@ class ImapClient {
     this.pass = o.pass || '';
     this.ca = o.ca || null;         // 自签 CA（测试/内网邮件服务器）
     this.secure = o.secure !== false; // false=明文（仅测试）
+    this.onProgress = typeof o.onProgress === 'function' ? o.onProgress : null;
     this.servername = o.servername || '';
     this.socket = null;
     this.buf = Buffer.alloc(0);
     this.pending = [];   // 等待中的读取请求
     this.connected = false;
     this.closed = false;
+    // 单次等待服务器响应的上限。测试可用 opts.timeout 缩短，避免真的等 30 秒。
+    this.timeout = Number(o.timeout) > 0 ? Number(o.timeout) : OP_TIMEOUT;
   }
 
   connect() {
@@ -431,14 +434,27 @@ class ImapClient {
       }) : net.connect({ host: this.host, port: this.port });
       this.socket = sock;
 
+      let settled = false;
       const onError = (e) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(connectTimer);
         this._failAll(e);
         reject(e);
       };
       sock.once('error', onError);
 
+      // TCP/TLS 握手阶段也可能挂住（防火墙丢包、服务器不回 Certificate），
+      // 这段还没到 _readLine，必须由独立定时器兜底。
+      const connectTimer = setTimeout(() => {
+        const e = new Error('IMAP 连接超时（' + Math.round(this.timeout / 1000) + 's 未连上 ' + this.host + ':' + this.port + '）');
+        sock.destroy(e);
+        onError(e);
+      }, this.timeout);
+
       const readyEvent = secure ? 'secureConnect' : 'connect';
       sock.on(readyEvent, () => {
+        clearTimeout(connectTimer);
         sock.removeListener('error', onError);
         this.connected = true;
         sock.on('data', (chunk) => {
@@ -452,33 +468,54 @@ class ImapClient {
         });
         // 读取服务器欢迎语
         this._readLine().then((line) => {
+          if (settled) return;
           if (!/^\* OK/i.test(line)) {
+            settled = true;
             reject(new Error('IMAP 服务器未返回 OK：' + line));
             return;
           }
+          settled = true;
           resolve(this);
-        }).catch(reject);
+        }).catch((e) => { if (!settled) { settled = true; reject(e); } });
       });
     });
   }
 
   _failAll(err) {
     const ps = this.pending.splice(0, this.pending.length);
-    ps.forEach((p) => p.reject(err));
+    ps.forEach((p) => {
+      clearTimeout(p.timer);
+      p.reject(err);
+    });
+  }
+
+  /* 把等待项挂入队列，并设超时。
+   * 没有超时 = 服务器不回数据就永久挂起（用户看到「正在连接邮箱…」再也不动）。 */
+  _wait(p) {
+    p.timer = setTimeout(() => {
+      const i = this.pending.indexOf(p);
+      if (i < 0) return; // 已被正常响应消费
+      this.pending.splice(i, 1);
+      // 只废掉当前这一条等待；连接还能继续用于后续命令。
+      p.reject(new Error('IMAP 服务器响应超时（' + Math.round(this.timeout / 1000) + 's 未回数据）'));
+      // 超时说明协议流已对不上（后续回答会错位），销毁连接避免污染下一次同步。
+      this._failAll(new Error('IMAP 连接已中断（响应超时）'));
+      if (this.socket) this.socket.destroy();
+    }, this.timeout);
+    this.pending.push(p);
+    this._pump();
   }
 
   /* 读取原语：行（latin1 字符串）与字节块（Buffer） */
   _readLine() {
     return new Promise((resolve, reject) => {
-      this.pending.push({ type: 'line', resolve, reject });
-      this._pump();
+      this._wait({ type: 'line', resolve, reject });
     });
   }
 
   _readBytes(size) {
     return new Promise((resolve, reject) => {
-      this.pending.push({ type: 'bytes', size, resolve, reject });
-      this._pump();
+      this._wait({ type: 'bytes', size, resolve, reject });
     });
   }
 
@@ -492,6 +529,7 @@ class ImapClient {
         const line = this.buf.slice(0, i).toString('latin1');
         this.buf = this.buf.slice(i + 2);
         this.pending.shift();
+        clearTimeout(p.timer);
         p.resolve(line);
         continue;
       }
@@ -500,6 +538,7 @@ class ImapClient {
       const bytes = this.buf.slice(0, p.size);
       this.buf = this.buf.slice(p.size);
       this.pending.shift();
+      clearTimeout(p.timer);
       p.resolve(bytes);
     }
   }
@@ -634,6 +673,9 @@ class ImapClient {
     const out = [];
     const BATCH = 20;
     for (let k = 0; k < uids.length; k += BATCH) {
+      if (typeof this.onProgress === 'function') {
+        this.onProgress('fetch', '正在拉取邮件正文（' + Math.min(k + BATCH, uids.length) + '/' + uids.length + '）', 50 + Math.round(30 * (k / uids.length)));
+      }
       const batch = uids.slice(k, k + BATCH);
       for (const uid of batch) {
         this.socket.write('f' + uid + ' UID FETCH ' + uid + ' (BODY.PEEK[])\r\n');
@@ -690,10 +732,21 @@ async function fetchUnseen(opts) {
   const o = opts || {};
   const kw = String(o.subjectKeyword || '').trim();
   const client = new ImapClient(o);
+  const tick = (phase, detail, percent) => {
+    if (typeof o.onProgress === 'function') o.onProgress(phase, detail, percent);
+  };
   try {
+    console.log('[CC-Manager] 邮箱同步：连接 ' + (o.host || 'imap.qq.com') + ':' + (o.port || 993));
+    tick('connect', '正在连接邮箱服务器…', 5);
     await client.connect();
+    console.log('[CC-Manager] 邮箱同步：已连接，登录 ' + (o.user || ''));
+    tick('login', '已连接，正在登录…', 15);
     await client.login();
+    console.log('[CC-Manager] 邮箱同步：已登录，选择文件夹 ' + (o.mailbox || 'INBOX'));
+    tick('select', '已登录，正在打开文件夹 ' + (o.mailbox || 'INBOX'), 25);
     await client.selectMailbox(o.mailbox);
+    console.log('[CC-Manager] 邮箱同步：搜索邮件…');
+    tick('search', '正在搜索账单邮件…', 35);
     let uids = await client.search(o);
     // 服务端搜索返回 0 封：可能是中文编码不匹配导致的静默无结果（不是报错）。
     // 退回全量搜索，改由客户端按解码主题过滤 —— 否则「配置后一封都搜不到」且无提示。
@@ -701,6 +754,8 @@ async function fetchUnseen(opts) {
       uids = await client.search(Object.assign({}, o, { subjectKeyword: '' }));
     }
     const matched = uids.length;
+    console.log('[CC-Manager] 邮箱同步：命中 ' + matched + ' 封，拉取正文…');
+    tick('fetch', '命中 ' + matched + ' 封，正在拉取正文…', 50);
     if (Array.isArray(o.skipUids) && o.skipUids.length) {
       const skip = new Set(o.skipUids.map(String));
       uids = uids.filter((u) => !skip.has(String(u)));
@@ -733,6 +788,7 @@ async function fetchUnseen(opts) {
 async function fetchMailboxes(opts) {
   const client = new ImapClient(opts || {});
   try {
+    console.log('[CC-Manager] 获取邮箱文件夹：连接 ' + (opts.host || 'imap.qq.com'));
     await client.connect();
     await client.login();
     return await client.listMailboxes();

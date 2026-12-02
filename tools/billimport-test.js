@@ -28,7 +28,7 @@ function makeMyCard(id, bank, tail) {
   return {
     id, cardId: 'c-' + id, bank, name: bank + '测试卡', org: '银联', level: '金卡',
     annualFee: 0, waiverType: '免年费', waiverCondition: '0', waiverPolicy: '',
-    cardTail: tail, lastPayDate: '', billDay: 8, graceDays: 3,
+    cardTail: tail, last4: tail, lastPayDate: '', billDay: 8, graceDays: 3,
     repayMode: 'fixed', repayValue: 28,
   };
 }
@@ -202,15 +202,30 @@ function makeEml(subject, from, text) {
   }
 
   console.log('');
-  console.log('=== 5. 无匹配持卡时明确报错 ===');
+  console.log('=== 5. 无匹配持卡时先入库，补卡后自动关联 ===');
   {
     const dir = makeDir();
     const store = new Store(dir);
     routes.init(store);
     store.write('mycards', [makeMyCard('other', '交通银行', '1234')]);
     const r = await importer(store, { bank: '广发银行', fileName: 'a.txt', base64: b64(CGB_TEXT) });
-    check('无匹配卡返回 400', r.status === 400, JSON.stringify(r.body));
-    check('错误提示引导先添加持卡', r.body.error.indexOf('我的持卡') >= 0, r.body.error);
+    check('无匹配卡仍导入成功', r.status === 200 && r.body.ok === true, JSON.stringify(r.body));
+    check('响应标记待关联', r.body.pendingCard === true && r.body.matched === null, JSON.stringify(r.body.matched));
+    check('未误挂到唯一持卡', store.readArray('consumptions').every((c) => c.myCardId === ''), JSON.stringify(store.readArray('consumptions')));
+    const before = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions'), {});
+    check('界面持卡栏为空', before.body.records.every((x) => x.cardName === ''), JSON.stringify(before.body.records.map((x) => x.cardName)));
+
+    // 走真实新增持卡接口，确认补卡即回填
+    const cards = await routes.handle('GET', '/api/cards', new URL('http://x/api/cards'), {});
+    const cgbType = cards.body.find((c) => c.bank === '广发银行');
+    check('卡种库有广发卡种', !!cgbType, String(cards.body.length));
+    const added = await routes.handle('POST', '/api/mycards', new URL('http://x/api/mycards'), {
+      cardId: cgbType.id, last4: '1617', alias: '广发1617',
+    }, {});
+    check('新增持卡成功', added.status === 201, JSON.stringify(added.body));
+    check('补卡后消费自动回填', store.readArray('consumptions').every((c) => c.myCardId === added.body.id), JSON.stringify(store.readArray('consumptions').map((c) => c.myCardId)));
+    const after = await routes.handle('GET', '/api/consumptions', new URL('http://x/api/consumptions'), {});
+    check('界面持卡栏显示新卡', after.body.records.every((x) => x.cardName === '广发1617'), JSON.stringify(after.body.records.map((x) => x.cardName)));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 

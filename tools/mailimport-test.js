@@ -56,7 +56,7 @@ function makeMyCard(id, bank, name) {
   return {
     id, cardId: 'c' + id, bank, name, org: '银联', level: '金卡',
     annualFee: 0, waiverType: '免年费', waiverCondition: '0', waiverPolicy: '',
-    cardTail: '1234', lastPayDate: '', billDay: 8, graceDays: 3,
+    cardTail: '1234', last4: '1234', lastPayDate: '', billDay: 8, graceDays: 3,
     repayMode: 'fixed', repayValue: 28,
   };
 }
@@ -224,7 +224,7 @@ function makeMyCard(id, bank, name) {
   }
 
   console.log('');
-  console.log('=== 6. 匹配不到持卡时不写库 ===');
+  console.log('=== 6. 匹配不到持卡时先入库、持卡栏留空 ===');
   {
     const dir = makeDir();
     const store = new Store(dir);
@@ -236,9 +236,20 @@ function makeMyCard(id, bank, name) {
     require('../server/imap').fetchUnseen = (opts) => origFetch(Object.assign({}, opts, { ca: srv.ca, secure: srv.secure !== false }));
     try {
       const out = await mailimport.syncBills(store, {});
-      check('标记为匹配失败', out.failed === 1, String(out.failed));
-      check('结果状态为 no-card', out.results[0] && out.results[0].status === 'no-card', JSON.stringify(out.results[0]));
-      check('未写账单', store.readArray('bills').length === 0);
+      check('仍计为导入', out.imported === 1 && out.failed === 0, JSON.stringify({ i: out.imported, f: out.failed }));
+      check('结果标记待关联', out.results[0] && out.results[0].status === 'ok' && out.results[0].pendingCard === true, JSON.stringify(out.results[0]));
+      const bills = store.readArray('bills');
+      const cons = store.readArray('consumptions');
+      check('账单已入库但 myCardId 为空', bills.length === 1 && !bills[0].myCardId, JSON.stringify(bills));
+      check('账单保留银行+尾号身份', bills[0] && bills[0].bank === '招商银行' && bills[0].cardTail === '1234', JSON.stringify(bills[0]));
+      check('消费已入库但 myCardId 为空', cons.length === 2 && cons.every((c) => !c.myCardId), JSON.stringify(cons.map((c) => c.myCardId)));
+      check('消费未误挂到唯一持卡', cons.every((c) => c.myCardId !== 'm1'), JSON.stringify(cons.map((c) => c.myCardId)));
+
+      // 补上对应持卡后自动回填
+      store.write('mycards', [makeMyCard('m1', '交通银行', '交行某卡'), makeMyCard('m2', '招商银行', '招商卡')]);
+      const relinked = mailimport.relinkRecords(store);
+      check('补卡后回填 2 条消费 + 1 条账单', relinked.consumptions === 2 && relinked.bills === 1, JSON.stringify(relinked));
+      check('回填到新卡', store.readArray('consumptions').every((c) => c.myCardId === 'm2'), JSON.stringify(store.readArray('consumptions').map((c) => c.myCardId)));
     } finally {
       require('../server/imap').fetchUnseen = origFetch;
       await srv.close();
@@ -275,12 +286,57 @@ function makeMyCard(id, bank, name) {
   {
     const cards = [
       makeMyCard('m1', '招商银行', '招行经典白'),
-      Object.assign(makeMyCard('m2', '交通银行', '交行Y-POWER'), { cardTail: '5678' }),
+      Object.assign(makeMyCard('m2', '交通银行', '交行Y-POWER'), { cardTail: '5678', last4: '5678' }),
     ];
-    check('尾号匹配', (mailimport.matchMyCard(cards, { cardTail: '5678' }) || {}).card.id === 'm2');
+    check('银行+后四位匹配', (mailimport.matchMyCard(cards, { bank: '交通银行', cardTail: '5678' }) || {}).card.id === 'm2');
+    check('同尾号跨银行不误配', mailimport.matchMyCard(cards, { bank: '招商银行', cardTail: '5678' }) === null);
+    check('仅一张持卡也不兜底', mailimport.matchMyCard([cards[0]], { bank: '中国银行', cardTail: '3305' }) === null);
+    check('尾号匹配（银行未识别）', (mailimport.matchMyCard(cards, { cardTail: '5678' }) || {}).card.id === 'm2');
     check('尾号不匹配时不误配', (mailimport.matchMyCard(cards, { cardTail: '9999' }) || {}).card === undefined);
     check('银行唯一时匹配', (mailimport.matchMyCard(cards, { bank: '交通银行' }) || {}).card.id === 'm2');
     check('空持卡列表不匹配', mailimport.matchMyCard([], { bank: '招商银行' }) === null);
+  }
+
+  console.log('');
+  console.log('=== 9. 同步进度（前端轮询用）===');
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mailimport-progress-'));
+    const store = new Store(dir);
+    fs.writeFileSync(path.join(dir, 'imapConfig.json'), JSON.stringify({
+      user: 'u@qq.com', pass: 'code', host: '127.0.0.1', port: 993, enabled: true,
+    }));
+    const imapMod = require('../server/imap');
+    const orig = imapMod.fetchUnseen;
+    const seen = [];
+    imapMod.fetchUnseen = async (opts) => {
+      // 模拟服务端在等待 IO 时把进度推出来
+      opts.onProgress('connect', '正在连接邮箱服务器…', 5);
+      opts.onProgress('search', '正在搜索账单邮件…', 35);
+      seen.push(mailimport.getProgress());
+      return { mails: [], matched: 0, filtered: [] };
+    };
+    try {
+      const out = await mailimport.syncBills(store, { dryRun: true });
+      check('同步成功', out.ok === true);
+      check('阶段进度被记录', seen[0] && seen[0].phase === 'search' && seen[0].percent === 35, JSON.stringify(seen[0]));
+      const end = mailimport.getProgress();
+      check('结束后 active 归零', end.active === false, JSON.stringify(end));
+      check('结束后进度 100%', end.percent === 100, JSON.stringify(end));
+    } finally {
+      imapMod.fetchUnseen = orig;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  {
+    // 未配置邮箱也必须清掉 active，否则前端会永远轮询
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mailimport-progress2-'));
+    const store = new Store(dir);
+    try {
+      await mailimport.syncBills(store, { dryRun: true });
+      check('未配置时 active 归零', mailimport.getProgress().active === false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   console.log('');

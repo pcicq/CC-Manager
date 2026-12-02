@@ -32,7 +32,19 @@ async function api(path, opts) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(body);
   }
-  const res = await fetch(path, { method: opts.method || 'GET', headers, body });
+  // 无超时的 fetch 会在后端卡住时永久挂起（如 IMAP 同步），界面停在「正在连接邮箱…」。
+  // 用 AbortController 给出明确失败，让用户能重试而不是干等。
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 180000);
+  let res;
+  try {
+    res = await fetch(path, { method: opts.method || 'GET', headers, body, signal: ctrl.signal });
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('请求超时（3 分钟），服务端可能仍在同步；请查看容器日志确认卡在哪一步');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
   if (res.status === 204) return null;
   const ct = res.headers.get('content-type') || '';
   if (!ct.includes('json')) return res.text();
@@ -168,6 +180,8 @@ const state = {
   consumptionScope: 'all',
   consumptionSource: 'all',
   consumptionCard: '',
+  consumptionPage: 1,
+  consumptionPageSize: 50,
   // 卡/票页筛选
   voucherTypeFilter: 'all',
   knowledgeCatFilter: 'all',
@@ -582,11 +596,11 @@ function bindPageEvents() {
     const fileImportBtn = $('#btn-cons-import', app);
     if (fileImportBtn) fileImportBtn.addEventListener('click', openBillFileImportModal);
     const scopeSel = $('#cons-scope', app);
-    if (scopeSel) scopeSel.addEventListener('change', (e) => { state.consumptionScope = e.target.value; loadConsumptions(); });
+    if (scopeSel) scopeSel.addEventListener('change', (e) => { state.consumptionScope = e.target.value; state.consumptionPage = 1; loadConsumptions(); });
     const sourceSel = $('#cons-source', app);
-    if (sourceSel) sourceSel.addEventListener('change', (e) => { state.consumptionSource = e.target.value; loadConsumptions(); });
+    if (sourceSel) sourceSel.addEventListener('change', (e) => { state.consumptionSource = e.target.value; state.consumptionPage = 1; loadConsumptions(); });
     const cardSel = $('#cons-card', app);
-    if (cardSel) cardSel.addEventListener('change', (e) => { state.consumptionCard = e.target.value; loadConsumptions(); });
+    if (cardSel) cardSel.addEventListener('change', (e) => { state.consumptionCard = e.target.value; state.consumptionPage = 1; loadConsumptions(); });
     const refreshBtn = $('#btn-cons-refresh', app);
     if (refreshBtn) refreshBtn.addEventListener('click', () => loadConsumptions());
     loadConsumptions();
@@ -1478,7 +1492,20 @@ async function openMailSyncModal() {
     const btn = dryRun ? $('#btn-mail-dryrun') : $('#btn-mail-now');
     btn.disabled = true;
     if (retryUnrecognized && $('#btn-mail-retry')) $('#btn-mail-retry').disabled = true;
-    box.innerHTML = '<span style="color:var(--text-2)">正在连接邮箱…</span>';
+    // 轮询后端进度：IMAP 等待期间服务端事件循环空闲，这个接口能正常响应。
+    // 没有进度时用户只能看到静态文字，误以为接口假死。
+    const showProgress = (p) => {
+      if (!p || !p.active) return;
+      const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+      box.innerHTML = '<div class="progress">' +
+        '<div class="progress-track"><div class="progress-fill" style="width:' + pct + '%"></div></div>' +
+        '<div class="progress-text"><span>' + esc(p.detail || p.phase || '正在同步…') + '</span>' +
+        '<span>' + pct + '%</span></div></div>';
+    };
+    let progressTimer = setInterval(() => {
+      api('/api/mails/progress').then(showProgress).catch(() => {});
+    }, 800);
+    api('/api/mails/progress').then(showProgress).catch(() => {});
     try {
       const r = await api('/api/mails/sync', {
         method: 'POST', body: { dryRun: !!dryRun, retryUnrecognized: !!retryUnrecognized },
@@ -1501,7 +1528,9 @@ async function openMailSyncModal() {
       (r.results || []).slice(0, 20).forEach((x) => {
         let detail = '';
         if (x.status === 'ok') {
-          detail = '已导入 → ' + esc(x.card || '') + '（' + esc(x.matchReason || '') + '）' +
+          detail = '已导入 → ' + (x.pendingCard
+            ? '<span style="color:#e67e22">待关联持卡</span>'
+            : esc(x.card || '')) + '（' + esc(x.matchReason || '') + '）' +
             (x.source === 'pdf' ? '【PDF 附件】' : '');
           (x.actions || []).forEach((a) => {
             if (a.type === 'bill') {
@@ -1527,6 +1556,7 @@ async function openMailSyncModal() {
     } catch (e) {
       box.innerHTML = '<span style="color:#c0392b">同步失败：' + esc(e.message || e) + '</span>';
     } finally {
+      clearInterval(progressTimer);
       btn.disabled = false;
       if (retryUnrecognized && $('#btn-mail-retry')) $('#btn-mail-retry').disabled = false;
     }
@@ -1595,7 +1625,9 @@ async function openBillFileImportModal() {
         '<b>' + (dryRun ? '预演完成（未写库）' : '导入完成') + '</b><br>' +
         '银行：' + esc(r.bank) + '　账单月份：' + esc(p.month || '—') + '<br>' +
         '账单金额：' + fmtMoney(p.amount || 0) + '　到期还款日：' + esc(p.dueDate || '—') + '<br>' +
-        '匹配持卡：' + esc(r.matched ? r.matched.name : '—') + '（' + esc(r.matched ? r.matched.reason : '—') + '）<br>' +
+        '匹配持卡：' + (r.matched
+          ? esc(r.matched.name) + '（' + esc(r.matched.reason) + '）'
+          : '<span style="color:#e67e22">待关联</span>（添加对应银行+尾号的持卡后自动回填）') + '<br>' +
         '识别明细 ' + fmtInt(p.txnCount || 0) + ' 条，' +
         (consAction
           ? (consAction.status === 'created'
@@ -2824,23 +2856,36 @@ async function loadConsumptions() {
     scope: state.consumptionScope,
     source: state.consumptionSource,
     myCardId: state.consumptionCard,
+    page: String(state.consumptionPage),
+    pageSize: String(state.consumptionPageSize),
   });
   try {
     const data = await api('/api/consumptions?' + qs.toString());
     state.consumptionData = data;
+    // 服务端可能把越界页码收敛到末页，前端状态跟着回正
+    state.consumptionPage = data.page || 1;
     const stats = $('#consumption-stats');
     if (stats) {
-      const mailCount = (data.records || []).filter((r) => r.source === 'mail').length;
       stats.innerHTML =
         statCard('消费笔数', fmtInt(data.count) + ' 笔', '当前筛选范围', false) +
         statCard('消费合计', fmtMoney(data.total), '当前筛选范围', false) +
-        statCard('邮箱同步', fmtInt(mailCount) + ' 笔', '来自账单邮件清洗', false);
+        statCard('邮箱同步', fmtInt(data.mailCount || 0) + ' 笔', '来自账单邮件清洗', false);
     }
     const recs = data.records || [];
     if (!recs.length) {
       box.innerHTML = emptyBox('当前筛选条件下没有消费记录');
       return;
     }
+    // 分页信息来自服务端：统计卡片用筛选后全量，表格只渲染当前页
+    const page = data.page || 1;
+    const totalPages = data.totalPages || 1;
+    const pagerHtml = '<div class="pager">' +
+      '<button class="btn small" data-cons-page="prev"' + (page <= 1 ? ' disabled' : '') + '>上一页</button>' +
+      '<span class="pager-info">第 ' + fmtInt(page) + ' / ' + fmtInt(totalPages) + ' 页 · 共 ' + fmtInt(data.count || 0) + ' 条</span>' +
+      '<button class="btn small" data-cons-page="next"' + (page >= totalPages ? ' disabled' : '') + '>下一页</button>' +
+      '<select id="cons-page-size" class="filter-select" title="每页条数">' +
+      [20, 50, 100].map((n) => option2(String(n), n + ' 条/页', String(state.consumptionPageSize))).join('') +
+      '</select></div>';
     box.innerHTML = '<table class="record-table"><thead><tr>' +
       '<th>日期</th><th>银行</th><th>卡号</th><th>持卡</th><th>渠道</th><th>分类</th><th>备注</th><th>来源</th>' +
       '<th style="text-align:right">金额</th><th></th></tr></thead><tbody>' +
@@ -2862,7 +2907,7 @@ async function loadConsumptions() {
           '<td>' + esc(r.date) + '</td>' +
           '<td>' + bankLabel + '</td>' +
           '<td>' + cardLabel + '</td>' +
-          '<td>' + esc(r.cardName || '（已删除持卡）') + '</td>' +
+          '<td>' + esc(r.cardName || '—') + '</td>' +
           '<td>' + esc(r.channel || '其他') + '</td>' +
           '<td>' + esc(r.category || '其他') + '</td>' +
           '<td>' + esc(r.note || '') + '</td>' +
@@ -2870,7 +2915,23 @@ async function loadConsumptions() {
           '<td class="amount">' + fmtMoney(r.amount) + '</td>' +
           '<td class="row-del"><button class="link-btn danger" data-cons-del="' + esc(r.id) + '" data-cons-card="' + esc(r.myCardId) + '" title="删除这条记录">删</button></td>' +
           '</tr>';
-      }).join('') + '</tbody></table>';
+      }).join('') + '</tbody></table>' + pagerHtml;
+    // 翻页与每页条数：只更新分页状态，筛选条件保持不变
+    $$('[data-cons-page]', box).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        const next = page + (btn.dataset.consPage === 'next' ? 1 : -1);
+        if (next < 1 || next > totalPages) return;
+        state.consumptionPage = next;
+        loadConsumptions();
+      });
+    });
+    const sizeSel = $('#cons-page-size', box);
+    if (sizeSel) sizeSel.addEventListener('change', (e) => {
+      state.consumptionPageSize = Number(e.target.value) || 50;
+      state.consumptionPage = 1;
+      loadConsumptions();
+    });
     // 全局页删除：复用按卡删除接口，成功后重新加载
     $$('[data-cons-del]', box).forEach((btn) => {
       btn.addEventListener('click', async () => {

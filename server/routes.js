@@ -585,6 +585,7 @@ function matchRoute(method, pathname) {
     ['GET', /^\/api\/mails\/status$/],
     ['GET', /^\/api\/mails\/config$/],
     ['PUT', /^\/api\/mails\/config$/],
+    ['GET', /^\/api\/mails\/folders$/],
     ['GET', /^\/api\/calendar\.ics$/],
     ['GET', /^\/api\/bills$/],
     ['POST', /^\/api\/bills$/],
@@ -2302,6 +2303,10 @@ async function handle(method, pathname, url, body, req) {
       // 环境变量里已配好时，前端不允许覆盖（避免用户改坏部署级预置配置）
       envLocked: cfg.source === 'env',
     });
+  }
+  // 动态获取 IMAP 文件夹列表：供配置弹窗的下拉使用，凭据取已保存配置
+  if (pathname === '/api/mails/folders' && method === 'GET') {
+    return json(await mailimport.listMailboxes(store.dir));
   }
   if (pathname === '/api/mails/config' && method === 'PUT') {
     const incoming = body || {};

@@ -104,6 +104,25 @@ function loadConfig(dataDir) {
   };
 }
 
+/* 从已保存的配置连接 IMAP，列出可选文件夹（邮箱名保持服务端原始形式）。
+ * 凭据沿用 loadConfig：环境变量预置时同样能列出来，前端不必重填授权码。
+ */
+async function listMailboxes(dataDir) {
+  const cfg = loadConfig(dataDir);
+  if (!cfg.configured) {
+    return { ok: false, folders: [], error: '未配置邮箱（请先填写 QQ 邮箱与授权码并保存）' };
+  }
+  try {
+    const folders = await imap.fetchMailboxes({
+      host: cfg.host, port: cfg.port, user: cfg.user, pass: cfg.pass,
+    });
+    return { ok: true, folders: folders, error: '' };
+  } catch (e) {
+    console.error('[CC-Manager] 获取邮箱文件夹失败:', e && e.message ? e.message : e);
+    return { ok: false, folders: [], error: '邮箱连接失败：' + (e && e.message ? e.message : e) };
+  }
+}
+
 /* 哪些主题/发件人算「账单邮件」—— 用来过滤掉银行的营销邮件、催收短信等。
  * 判定宽松些：宁可多进来让解析器拒绝，也别漏掉账单（漏 = 用户数据缺失）。
  * 误判的代价只是「解析失败」并留下记录，不会写错数据；漏判的代价是账单丢失。
@@ -462,7 +481,7 @@ async function runScheduledSync(store) {
 }
 
 module.exports = {
-  loadConfig, syncBills, runScheduledSync, matchMyCard, applyParsed,
+  loadConfig, syncBills, listMailboxes, runScheduledSync, matchMyCard, applyParsed,
   loadState, saveState, statePath, BILL_SUBJECT_HINT,
   loadSavedConfig, saveSavedConfig, configPath,
 };

@@ -85,7 +85,7 @@ sync_version_refs() {
 }
 
 cmd_build() {
-  blue "构建 $IMAGE_NAME:$VERSION（单架构，载入本地）"
+  blue "构建 ${IMAGE_NAME}:${VERSION}（单架构，载入本地）"
   docker buildx build --builder "$BUILDER" --platform linux/amd64 --load \
     -t "$IMAGE_NAME:$VERSION" .
   green "完成：$IMAGE_NAME:$VERSION"

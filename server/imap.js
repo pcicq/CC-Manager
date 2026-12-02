@@ -290,6 +290,29 @@ function decodeMaybeUtf8(s) {
   return decoded;
 }
 
+/* IMAP 邮箱名用的是 modified UTF-7（RFC 2152），如「信用卡」→ &T+F1KFNh-。
+ * 下拉里必须显示解码后的中文，但 SELECT 时仍用原始名，避免服务端不认中文形式。
+ * 未在 &...- 段里的高位字节可能是服务器直接塞的 UTF-8，末尾再做启发式修正。
+ */
+function decodeModifiedUtf7(s) {
+  const input = String(s || '');
+  let out = '';
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] !== '&') { out += input[i++]; continue; }
+    const end = input.indexOf('-', i + 1);
+    if (end < 0) { out += input[i++]; continue; }
+    if (end === i + 1) { out += '&'; i = end + 1; continue; } // "&-" = 字面 &
+    // modified base64 用 ',' 代替 '/'
+    const bytes = Buffer.from(input.slice(i + 1, end).replace(/,/g, '/'), 'base64');
+    for (let k = 0; k + 1 < bytes.length; k += 2) {
+      out += String.fromCharCode((bytes[k] << 8) | bytes[k + 1]); // UTF-16BE
+    }
+    i = end + 1;
+  }
+  return decodeMaybeUtf8(out);
+}
+
 /* 定位头部与正文的分界（第一个空行）。
  * 用逐行扫描而非固定分隔符：真实邮件里 CRLF/LF 混用、或头尾多空行都存在，
  * 固定 indexOf('\r\n\r\n') 找不到时会退化成「整封邮件都是头部」，正文全丢。
@@ -515,6 +538,24 @@ class ImapClient {
     await this.cmd('a2', 'SELECT ' + quote(box));
   }
 
+  /* 列出全部邮箱文件夹：LIST "" "*"。
+   * name 是 IMAP 原始名（可能是 modified UTF-7），label 是给人看的解码名。
+   * \Noselect 的文件夹只能当父节点不能 SELECT，直接排除，避免用户选了无法同步的项。
+   */
+  async listMailboxes() {
+    const lines = await this.cmd('aL', 'LIST "" "*"');
+    const out = [];
+    for (const line of lines) {
+      const m = /^\*\s+LIST\s+\(([^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|\S+)\s+(?:"((?:[^"\\]|\\.)*)"|(\S+))\s*$/i.exec(line);
+      if (!m) continue;
+      if (/\bNoselect\b/i.test(m[1])) continue;
+      const raw = m[2] !== undefined ? m[2].replace(/\\(["\\])/g, '$1') : m[3];
+      if (!raw) continue;
+      out.push({ name: raw, label: decodeModifiedUtf7(raw) });
+    }
+    return out;
+  }
+
   /* 搜索邮件的 UID 列表。
    *
    * 为什么不能只搜 UNSEEN：账单邮件往往已经被用户自己在网页端看过（变成已读），
@@ -688,9 +729,21 @@ async function fetchUnseen(opts) {
   }
 }
 
+/* 一次性列举文件夹：连接 → 登录 → LIST → 断开。不 SELECT，避免改动任何邮件状态。 */
+async function fetchMailboxes(opts) {
+  const client = new ImapClient(opts || {});
+  try {
+    await client.connect();
+    await client.login();
+    return await client.listMailboxes();
+  } finally {
+    await client.close();
+  }
+}
+
 module.exports = {
-  ImapClient, fetchUnseen, parseMessage, pickBody, pickBodiesByType, collectBodies, collectAttachments, parseHeaders,
-  decodeCharset, decodeQuotedPrintable, decodeBase64, decodeMimeWords, decodeMaybeUtf8,
+  ImapClient, fetchUnseen, fetchMailboxes, parseMessage, pickBody, pickBodiesByType, collectBodies, collectAttachments, parseHeaders,
+  decodeCharset, decodeQuotedPrintable, decodeBase64, decodeMimeWords, decodeMaybeUtf8, decodeModifiedUtf7,
   imapDate,
   parseContentType, splitMultipart, headerParam,
   OP_TIMEOUT,

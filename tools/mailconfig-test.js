@@ -19,6 +19,7 @@ const path = require('path');
 const routes = require('../server/routes');
 const { Store } = require('../server/db');
 const mailimport = require('../server/mailimport');
+const { startServer } = require('./imap-test-server');
 
 let passed = 0, failed = 0;
 function check(name, cond, detail) {
@@ -279,6 +280,36 @@ function setup(dir) {
     } finally {
       if (old === undefined) delete process.env.IMAP_SINCE_DAYS; else process.env.IMAP_SINCE_DAYS = old;
       fs.rmSync(envDir, { recursive: true, force: true });
+    }
+  }
+
+  console.log('');
+  console.log('=== 11. /api/mails/folders 动态列表 ===');
+  {
+    const dir = makeDir();
+    setup(dir);
+    const srv = await startServer({
+      inbox: [], folders: [{ raw: 'INBOX' }, { raw: '&T+F1KFNh-' }],
+    });
+    const oldInsecure = process.env.IMAP_INSECURE;
+    // 测试用自签证书；生产连 imap.qq.com 仍走完整证书校验
+    process.env.IMAP_INSECURE = '1';
+    try {
+      const before = await routes.handle('GET', '/api/mails/folders', new URL('http://x/api/mails/folders'), {});
+      check('未配置时返回 ok=false 且不崩', before.body.ok === false, JSON.stringify(before.body));
+
+      await routes.handle('PUT', '/api/mails/config', new URL('http://x/api/mails/config'), {
+        user: '12345678@qq.com', pass: 'abcdefghijklmnop', host: '127.0.0.1', port: srv.port,
+      });
+      const got = await routes.handle('GET', '/api/mails/folders', new URL('http://x/api/mails/folders'), {});
+      check('配置后返回 ok=true', got.body.ok === true, JSON.stringify(got.body));
+      check('返回 IMAP 的 2 个文件夹', (got.body.folders || []).length === 2, JSON.stringify(got.body.folders));
+      check('文件夹显示名已解码', got.body.folders[1] && got.body.folders[1].label === '信用卡', JSON.stringify(got.body.folders[1]));
+      check('响应不回传授权码', JSON.stringify(got.body).indexOf('abcdefghijklmnop') < 0, JSON.stringify(got.body));
+    } finally {
+      if (oldInsecure === undefined) delete process.env.IMAP_INSECURE; else process.env.IMAP_INSECURE = oldInsecure;
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   }
 

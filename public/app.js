@@ -1372,7 +1372,10 @@ async function openMailSyncModal() {
       '<input id="mail-port-input" type="number" value="' + esc(cfg.port || 993) + '" style="width:100%"></div>' +
       '</div>' +
       '<div class="field" style="margin-bottom:8px"><label>邮箱文件夹（账单所在文件夹，默认 INBOX）</label>' +
-      '<input id="mail-mailbox-input" type="text" value="' + esc(cfg.mailbox || 'INBOX') + '" style="width:100%"></div>' +
+      '<select id="mail-mailbox-input" class="filter-select" style="width:100%">' +
+      '<option value="' + esc(cfg.mailbox || 'INBOX') + '">' + esc(cfg.mailbox || 'INBOX') + '（当前配置）</option>' +
+      '</select>' +
+      '<div id="mail-folder-hint" style="font-size:11px;color:var(--text-3);margin-top:4px">正在获取 IMAP 文件夹…</div></div>' +
       '<div class="field" style="margin-bottom:8px"><label>主题包含关键词（默认「电子账单」；留空 = 不过滤）</label>' +
       '<input id="mail-subject-input" type="text" placeholder="电子账单" value="' + esc(cfg.subjectKeyword || '') + '" style="width:100%"></div>' +
       '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:8px;cursor:pointer">' +
@@ -1412,6 +1415,37 @@ async function openMailSyncModal() {
     '<button class="btn" id="btn-mail-retry">重新扫描未识别</button>' +
     '<button class="btn" id="btn-mail-dryrun">预演（不写库）</button>' +
     '<button class="btn primary" id="btn-mail-now">立即同步</button>');
+
+  // 文件夹下拉：从 IMAP LIST 动态获取。下拉值保留服务端原始名（SELECT 直接用），
+  // 只把显示名改成解码后的中文；当前配置若不在列表里（例如手填的中文名）则保留兜底项。
+  const loadFolders = async () => {
+    const sel = $('#mail-mailbox-input');
+    const hint = $('#mail-folder-hint');
+    if (!sel || !hint) return; // 环境变量锁定配置时不渲染邮箱表单
+    sel.disabled = true;
+    try {
+      const r = await api('/api/mails/folders');
+      if (!r.ok) throw new Error(r.error || '获取失败');
+      const folders = r.folders || [];
+      if (!folders.length) throw new Error('IMAP 未返回可选文件夹');
+      const current = sel.value;
+      sel.innerHTML = folders.map((f) =>
+        '<option value="' + esc(f.name) + '">' + esc(f.label || f.name) + '</option>').join('');
+      // 旧配置可能存的是解码后的中文名，与 LIST 返回的 UTF-7 原名不同，两种都认
+      const match = folders.find((f) => f.name === current || f.label === current);
+      if (match) sel.value = match.name;
+      else sel.insertAdjacentHTML('afterbegin',
+        '<option value="' + esc(current) + '">' + esc(current) + '（当前配置）</option>');
+      hint.style.color = 'var(--text-3)';
+      hint.textContent = '共 ' + folders.length + ' 个文件夹（来自 IMAP）';
+    } catch (e) {
+      hint.style.color = '#c0392b';
+      hint.textContent = '获取文件夹失败：' + (e.message || e) + '；保存配置后可重试';
+    } finally {
+      sel.disabled = false;
+    }
+  };
+  loadFolders();
 
   // 保存配置
   const saveBtn = $('#btn-mail-save');

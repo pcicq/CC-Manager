@@ -318,6 +318,32 @@ function buildMail(opts) {
   }
 
   console.log('');
+  console.log('=== 12. LIST 文件夹（modified UTF-7 解码 + 排除 Noselect）===');
+  {
+    const srv = await startServer({
+      inbox: [],
+      folders: [
+        { raw: 'INBOX' },
+        { raw: '&T+F1KFNh-' }, // 「信用卡」的 modified UTF-7 形式
+        { raw: 'Parent', flags: '\\Noselect' },
+      ],
+    });
+    try {
+      const folders = await imap.fetchMailboxes({
+        host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code',
+        ca: srv.ca, secure: srv.secure !== false,
+      });
+      check('返回 2 个可选文件夹', folders.length === 2, JSON.stringify(folders));
+      check('INBOX 原样保留', folders[0] && folders[0].name === 'INBOX', JSON.stringify(folders[0]));
+      check('UTF-7 名称解码为中文显示', folders[1] && folders[1].label === '信用卡', JSON.stringify(folders[1]));
+      check('保留 IMAP 原始名供 SELECT', folders[1] && folders[1].name === '&T+F1KFNh-', JSON.stringify(folders[1]));
+      check('LOGIN 后发 LIST、不 SELECT', /a1 LOGIN/.test(srv.state.commands[0] || '') &&
+        /aL LIST "" "\*"/.test(srv.state.commands[1] || '') &&
+        !srv.state.commands.some((c) => /SELECT/.test(c)), JSON.stringify(srv.state.commands));
+    } finally { await srv.close(); }
+  }
+
+  console.log('');
   console.log('========================================');
   console.log('结果: 通过 ' + passed + ' / 失败 ' + failed);
   process.exit(failed ? 1 : 0);

@@ -49,6 +49,8 @@ function startServer(opts) {
 
   const state = {
     inbox: o.inbox || [],
+    // LIST 返回的文件夹：{raw, flags?}，raw 为 IMAP 原始名（可含 modified UTF-7）
+    folders: o.folders || [],
     // 记录收到的命令序列，测试里用于断言调用顺序
     commands: [],
     loginShouldFail: !!o.loginShouldFail,
@@ -100,6 +102,13 @@ function startServer(opts) {
       }
       if (!authed) {
         write(tag + ' NO Not authenticated\r\n');
+        return;
+      }
+      if (cmd === 'LIST') {
+        for (const f of state.folders) {
+          write('* LIST (' + (f.flags || '\\HasNoChildren') + ') "/" "' + f.raw + '"\r\n');
+        }
+        write(tag + ' OK LIST completed\r\n');
         return;
       }
       if (cmd === 'SELECT') {

@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.0 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.0
+docker build -t cc-manager:1.4.1 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.1
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -287,7 +287,7 @@ TRUST_PROXY=1
 2. 在「账单同步」弹窗里填：
    - **QQ 邮箱地址**：如 `12345678@qq.com`
    - **授权码**：上一步的 16 位码（**不是 QQ 密码**）
-   - **邮箱文件夹**：账单所在文件夹，默认 `INBOX`；若已把账单归到 QQ 邮箱的「信用卡」文件夹，需填该文件夹的 IMAP 名称
+   - **邮箱文件夹**：从下拉选择，选项由 IMAP `LIST` 动态返回（中文文件夹名自动解码，选中后按服务端原始名同步）；默认 `INBOX`，若已把账单归到 QQ 邮箱的「信用卡」文件夹，直接选它即可
    - **最近天数**：默认 30；填 **0 = 不限天数（扫全部邮件）**。要用 0 抓历史账单，需先在 QQ 邮箱
      「设置 → 账号与安全 → POP3/IMAP/SMTP/Exchange/CardDAV 服务」的**收取选项**里把「收取」从「最近 30 天」改成「**全部**」，
      否则 IMAP 只会暴露近 30 天的邮件（网页端搜到的历史账单在协议层看不到）

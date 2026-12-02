@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.4 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.4
+docker build -t cc-manager:1.4.5 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.5
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -332,15 +332,25 @@ IMAP_ENABLED=1
 |---|---|
 | **预演（不写库）** | 只报告「解析出了什么、匹配到哪张卡」，**不写任何数据** —— 首次配置时先用它确认解析正确 |
 | **立即同步** | 真正导入账单与消费明细 |
+| **从存档重建** | 用当前业务规则从已存档的解析结果重新派生账单/流水，补齐历史漏掉的数据（如退款），幂等不重复 |
+| **重拉历史补档** | 忽略已处理标记、天数与未读限制，全量重拉历史邮件补齐存档；完成后再点「从存档重建」 |
+
+### 邮件存档与业务重放
+
+同步时每封成功解析的邮件都把**完整解析结果**（含全部原始明细与退款标记）存入 `data/cc-manager.db` 的
+`mailArchive` 表（按 UID 幂等）。业务数据（账单/流水）从存档派生，不再依赖邮箱是否还有增量。
+
+退款/还款识别、消费清洗这些规则迭代后，点「**从存档重建**」即可补齐历史漏掉的数据，不用重连邮箱。
+如果历史邮件是加存档功能之前同步的（存档为空），先点「**重拉历史补档**」全量拉取填档，再重建。
 
 ### 匹配与幂等
 
-- **持卡匹配**：优先「卡号尾号 + 银行」双条件（尾号在不同银行间可能重复，必须同时校验银行）；
-  无尾号时退回「银行唯一匹配」；只有一张持卡时直接匹配
+- **持卡匹配**：严格「银行 + 卡号后四位」双命中；匹配不到时账单/流水照常入库、持卡栏留空，
+  新增对应持卡后自动回填。**不做「只有一张持卡就归过去」兜底** —— 那会把所有银行的账单挂到同一张卡
 - **不重复导入**：已处理的邮件 UID 记录在 `data/mailState.json`（UID 在邮箱内稳定，序号会漂移不能用），
   重复拉取同一封邮件不会重复写库
 - **账单唯一性**：同一张卡 + 同一个出账月份只允许一条账单（与手工建账口径一致）
-- **消费去重**：按「日期 + 金额 + 摘要」判重
+- **消费去重**：按「类型 + 日期 + 金额 + 摘要」判重（类型进键，避免同额消费与退款互相吞掉）
 
 ### 各家银行邮件格式差异
 
@@ -516,7 +526,9 @@ node tools/ui-test.js                # 直接跑，无需 NODE_PATH
 | GET/POST | /api/bills | 账单流水查询/新增 |
 | PUT/DELETE | /api/bills/:id | 账单标记已还/删除 |
 | POST | /api/mycards/:id/bills/generate | 生成本期账单 |
-| POST | /api/mails/sync | 账单邮件同步（body: `{dryRun}` 预演不写库） |
+| POST | /api/mails/sync | 账单邮件同步（body: `{dryRun}` 预演、`{force}` 全量重拉补档） |
+| POST | /api/mails/replay | 从存档重放，用当前规则重新派生账单/流水（幂等） |
+| GET | /api/mails/archive | 存档概览（数量与最近几封） |
 | POST | /api/bills/import | 账单文件导入（body: `{bank, fileName, base64, dryRun}`；`dryRun=true` 只预演不写库；支持 PDF/EML/HTML/TXT） |
 | GET | /api/mails/status | 邮箱配置状态与已处理邮件数 |
 | GET/PUT | /api/mails/config | 邮箱配置读写（授权码只回掩码，环境变量预置时只读） |

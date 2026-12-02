@@ -1397,9 +1397,11 @@ function unrecognizedHtml(st) {
 async function openMailSyncModal() {
   let st = { configured: false, enabled: false, user: '', processedCount: 0, recent: [] };
   let cfg = { user: '', pass: '', host: 'imap.qq.com', port: 993, enabled: false, mailbox: 'INBOX', subjectKeyword: '电子账单', envLocked: false };
+  let archive = { count: 0, latest: [] };
   try {
     st = await api('/api/mails/status');
     cfg = await api('/api/mails/config');
+    archive = await api('/api/mails/archive');
   } catch (e) { /* 查询失败不阻断弹窗 */ }
 
   const locked = !!cfg.envLocked;
@@ -1456,10 +1458,14 @@ async function openMailSyncModal() {
     '<div style="font-size:12px;margin-bottom:12px">' + cfgHint + '</div>' +
     cfgHtml +
     '<div style="font-size:12px;color:var(--text-2);margin-bottom:8px">已处理邮件：<b>' +
-    fmtInt(st.processedCount || 0) + '</b> 封</div>' +
+    fmtInt(st.processedCount || 0) + '</b> 封；已存档解析结果：<b>' + fmtInt(archive.count || 0) + '</b> 封</div>' +
+    '<div style="font-size:11px;color:var(--text-3);margin-bottom:10px;line-height:1.6">' +
+    '存档保留每封邮件的完整解析明细（含退款标记）。业务规则更新后点「从存档重建」即可补齐历史漏掉的数据，无需重拉邮箱。</div>' +
     unrecognizedHtml(st) +
     '<div id="mail-sync-result" style="font-size:12px;color:var(--text-2);min-height:20px"></div>',
     '<button class="btn" data-close>关闭</button>' +
+    '<button class="btn" id="btn-mail-replay" title="用当前规则从存档重新派生账单与流水，幂等">从存档重建</button>' +
+    '<button class="btn" id="btn-mail-forceread" title="忽略已处理标记与天数范围，重拉全部历史邮件补齐存档；完成后再点「从存档重建」补数据">重拉历史补档</button>' +
     '<button class="btn" id="btn-mail-retry">重新扫描未识别</button>' +
     '<button class="btn" id="btn-mail-dryrun">预演（不写库）</button>' +
     '<button class="btn primary" id="btn-mail-now">立即同步</button>');
@@ -1521,11 +1527,12 @@ async function openMailSyncModal() {
     }
   });
 
-  const run = async (dryRun, retryUnrecognized) => {
+  const run = async (dryRun, retryUnrecognized, force) => {
     const box = $('#mail-sync-result');
-    const btn = dryRun ? $('#btn-mail-dryrun') : $('#btn-mail-now');
-    btn.disabled = true;
-    if (retryUnrecognized && $('#btn-mail-retry')) $('#btn-mail-retry').disabled = true;
+    const btn = $('#btn-mail-now');
+    const allBtns = ['#btn-mail-now', '#btn-mail-dryrun', '#btn-mail-retry', '#btn-mail-forceread', '#btn-mail-replay'];
+    allBtns.forEach((s) => { const b = $(s); if (b) b.disabled = true; });
+    if (btn) btn.disabled = true;
     // 轮询后端进度：IMAP 等待期间服务端事件循环空闲，这个接口能正常响应。
     // 没有进度时用户只能看到静态文字，误以为接口假死。
     const showProgress = (p) => {
@@ -1542,7 +1549,7 @@ async function openMailSyncModal() {
     api('/api/mails/progress').then(showProgress).catch(() => {});
     try {
       const r = await api('/api/mails/sync', {
-        method: 'POST', body: { dryRun: !!dryRun, retryUnrecognized: !!retryUnrecognized },
+        method: 'POST', body: { dryRun: !!dryRun, retryUnrecognized: !!retryUnrecognized, force: !!force },
       });
       const lines = [];
       lines.push('<b>' + (dryRun ? '预演完成' : '同步完成') + '</b>：扫描 ' + fmtInt(r.scanned) +
@@ -1553,11 +1560,8 @@ async function openMailSyncModal() {
       if (r.retryCleared) {
         lines.push('　（已清除 ' + fmtInt(r.retryCleared) + ' 封「未识别」标记，重新扫描）');
       }
-      if (r.alreadyProcessed) {
-        lines.push('　（其中 ' + fmtInt(r.alreadyProcessed) + ' 封此前已处理过，未重复拉取）');
-      }
-      if (r.retryCleared) {
-        lines.push('　（已清除 ' + fmtInt(r.retryCleared) + ' 封「未识别」标记，重新扫描）');
+      if (r.archived) {
+        lines.push('　（新存档 ' + fmtInt(r.archived) + ' 封邮件，可用于后续从存档重建）');
       }
       (r.results || []).slice(0, 20).forEach((x) => {
         let detail = '';
@@ -1591,14 +1595,40 @@ async function openMailSyncModal() {
       box.innerHTML = '<span style="color:#c0392b">同步失败：' + esc(e.message || e) + '</span>';
     } finally {
       clearInterval(progressTimer);
-      btn.disabled = false;
-      if (retryUnrecognized && $('#btn-mail-retry')) $('#btn-mail-retry').disabled = false;
+      allBtns.forEach((s) => { const b = $(s); if (b) b.disabled = false; });
     }
   };
   $('#btn-mail-dryrun').addEventListener('click', () => run(true));
   $('#btn-mail-now').addEventListener('click', () => run(false));
   const retryBtn = $('#btn-mail-retry');
   if (retryBtn) retryBtn.addEventListener('click', () => run(false, true));
+  const forceBtn = $('#btn-mail-forceread');
+  if (forceBtn) forceBtn.addEventListener('click', () => run(false, false, true));
+  // 从存档重建：不连邮箱，纯用已存解析结果按当前规则重新派生业务数据
+  const replayBtn = $('#btn-mail-replay');
+  if (replayBtn) replayBtn.addEventListener('click', async () => {
+    replayBtn.disabled = true;
+    const box = $('#mail-sync-result');
+    box.innerHTML = '<span style="color:var(--text-2)">正在从存档重建…</span>';
+    const poll = setInterval(() => {
+      api('/api/mails/progress').then((p) => {
+        if (p && p.active) box.innerHTML = '<div class="progress"><div class="progress-track"><div class="progress-fill" style="width:' +
+          p.percent + '%"></div></div><div class="progress-text"><span>' + esc(p.detail || p.phase) + '</span><span>' + p.percent + '%</span></div></div>';
+      }).catch(() => {});
+    }, 500);
+    try {
+      const r = await api('/api/mails/replay', { method: 'POST', body: {} });
+      box.innerHTML = '<b>存档重建完成</b>：重放 ' + fmtInt(r.rebuilt) + ' 封，新建 ' + fmtInt(r.created) +
+        ' 条，跳过 ' + fmtInt(r.skipped) + ' 条，失败 ' + fmtInt(r.failed) + ' 条' +
+        (r.created > 0 ? '；<span style="color:#c0392b">已补齐此前漏掉的数据</span>' : '');
+      if (r.created > 0) loadAll();
+    } catch (e) {
+      box.innerHTML = '<span style="color:#c0392b">重建失败：' + esc(e.message || e) + '</span>';
+    } finally {
+      clearInterval(poll);
+      replayBtn.disabled = false;
+    }
+  });
 }
 
 // ---------- 弹窗：账单文件导入 ----------

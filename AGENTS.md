@@ -62,4 +62,5 @@ CC-Manager 是信用卡管理工具（Docker 版）：卡种数据库 + 我的�
 - `/api/consumptions` 的 `page/pageSize` 是可选参数：缺省仍返回全量（兼容老调用），显式 `pageSize` 才切片；`total/count/mailCount` 始终按筛选后全量算，不能随当前页波动
 - 流水类型：消费 `type='amount'`（老数据无 `type` 按消费处理），退款 `type='refund'`；还款/转账/存入等逆向交易按原始摘要二次识别后排除，不进流水也不计入统计。`/api/consumptions` 用 `type=all|amount|refund` 筛选；`total` 只统计消费，退款单独进 `refundTotal`，`spendCount/refundCount` 拆分笔数。判重键包含 `type`，避免同日同额同摘要的消费与退款互相覆盖
 - `/api/consumptions` 的筛选参数可叠加：`scope/source/type/myCardId/dateFrom/dateTo/bank`。`dateFrom/dateTo` 为 `YYYY-MM-DD` 字符串比较（非法格式直接忽略），与 `scope` 是 AND 关系，前端填日期时把 `scope` 归位到 `all`、选快捷范围时清空日期，双向互斥避免两个时间条件打架；`bank` 必须在「附带展示银行」之后过滤（记录 `bank` 优先、回退持卡 `bank`），否则记录没写银行但有持卡时会漏筛。银行下拉选项取 `meta.billImportBanks ∪ 我的持卡银行`
+- 邮件解析结果必须落 `mailArchive`（按 UID 幂等，含完整 `parsed.txns` 与退款标记），它是业务事实源；业务数据（账单/流水）从它派生。改退款/还款识别或清洗规则后，用 `POST /api/mails/replay` 从存档重放补历史，不重拉邮箱、幂等不重复写。没有存档的历史邮件需先 `POST /api/mails/sync {force:true}` 全量重拉补档（忽略 processed / sinceDays / unreadOnly），再 replay
 - 长期不用的临时脚本不要留在 `tools/`

@@ -106,6 +106,11 @@ function makeMyCard(id, bank, name) {
 
       const cons = store.readArray('consumptions');
       check('生成 2 条消费明细', cons.length === 2, String(cons.length));
+      // 存档：同步时把完整解析结果落库，供规则更新后重放
+      const arc = mailimport.loadArchive(store);
+      check('同步时存档 1 封', arc.length === 1, String(arc.length));
+      check('存档 UID 正确', arc[0] && arc[0].uid === '101', JSON.stringify(arc[0] && arc[0].uid));
+      check('存档含原始明细', arc[0] && Array.isArray(arc[0].parsed.txns) && arc[0].parsed.txns.length === 2, JSON.stringify(arc[0] && arc[0].parsed.txns));
       // 回归：账单曾因漏掉 store.write('bills') 而只存在内存里、没落库
       const { DatabaseSync } = require('node:sqlite');
       const sdb = new DatabaseSync(path.join(dir, 'cc-manager.db'));
@@ -282,6 +287,36 @@ function makeMyCard(id, bank, name) {
   }
 
   console.log('');
+  console.log('=== 7.5 force 重拉：补存档不重复写业务 ===');
+  {
+    const dir = makeDir();
+    const store = new Store(dir);
+    store.write('mycards', [makeMyCard('m1', '招商银行', '招行经典白')]);
+    const srv = await startServer({ inbox: [billMail(202, {})] });
+    process.env.IMAP_USER = 'u@qq.com';
+    process.env.IMAP_PASS = 'code';
+    process.env.IMAP_HOST = '127.0.0.1';
+    process.env.IMAP_PORT = String(srv.port);
+    const origFetch = require('../server/imap').fetchUnseen;
+    require('../server/imap').fetchUnseen = (opts) => origFetch(Object.assign({}, opts, { ca: srv.ca, secure: srv.secure !== false }));
+    try {
+      await mailimport.syncBills(store, {});
+      const first = mailimport.loadArchive(store).length;
+      const bills1 = store.readArray('bills').length;
+      const cons1 = store.readArray('consumptions').length;
+      // force：重新拉已处理邮件，存档不重复、业务不重复
+      const out = await mailimport.syncBills(store, { force: true });
+      check('force 同步成功', out.ok === true, out.error);
+      check('force 后存档仍 1 封', mailimport.loadArchive(store).length === first && first === 1, String(mailimport.loadArchive(store).length));
+      check('force 后账单不重复', store.readArray('bills').length === bills1, String(store.readArray('bills').length));
+      check('force 后消费不重复', store.readArray('consumptions').length === cons1, String(store.readArray('consumptions').length));
+    } finally {
+      require('../server/imap').fetchUnseen = origFetch;
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   console.log('=== 8. 持卡匹配逻辑（纯函数）===');
   {
     const cards = [

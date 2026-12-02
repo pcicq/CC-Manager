@@ -1,7 +1,7 @@
 # CC-Manager 部署清单（群晖 NAS）
 
 > ⚠️ **仅适用于群晖 NAS。** 用 **1Panel** 部署的看 `DEPLOY-1PANEL.md`。
-> 生成时间：2026-11-30　代码版本：`1.4.4`（远程 `main`）
+> 生成时间：2026-11-30　代码版本：`1.4.5`（远程 `main`）
 > 完整说明见 `DEPLOY-SYNOLOGY.md`，本文只给**可直接照抄的命令**。
 
 ---
@@ -47,7 +47,7 @@ sudo docker compose logs -f    # Ctrl+C 退出，不影响服务
 ```bash
 sudo docker compose ps          # STATUS 应显示 healthy
 curl -s http://127.0.0.1:3000/api/health
-# 期望：{"ok":true,"version":"1.4.4",...}
+# 期望：{"ok":true,"version":"1.4.5",...}
 ```
 
 浏览器打开 `http://<NAS内网IP>:3000`，输入 `.env` 里的令牌登录。
@@ -114,9 +114,9 @@ NAS 现场构建要下载 node 镜像，慢且依赖网络。直接推成品更�
 
 ```bash
 # 本地（能连 Docker Hub 的机器）
-docker build -t hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.4.4 .
+docker build -t hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.4.5 .
 docker login hkccr.ccs.tencentyun.com
-docker push hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.4.4
+docker push hkccr.ccs.tencentyun.com/<你的命名空间>/cc-manager:1.4.5
 
 # NAS 上改成只拉不构建
 # docker-compose.yml 里把 build 段注释掉，image 改成 TCR 地址

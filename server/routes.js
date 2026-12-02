@@ -593,6 +593,8 @@ function matchRoute(method, pathname) {
     ['POST', /^\/api\/notify\/check$/],
     ['GET', /^\/api\/notify\/history$/],
     ['POST', /^\/api\/mails\/sync$/],
+    ['POST', /^\/api\/mails\/replay$/],
+    ['GET', /^\/api\/mails\/archive$/],
     ['GET', /^\/api\/mails\/progress$/],
     ['GET', /^\/api\/mails\/status$/],
     ['GET', /^\/api\/mails\/config$/],
@@ -2438,9 +2440,24 @@ async function handle(method, pathname, url, body, req) {
       dryRun: b.dryRun === true,
       limit: Number(b.limit) || undefined,
       retryUnrecognized: b.retryUnrecognized === true,
+      // force：重拉已处理邮件补齐存档（如补第一次漏掉的退款）。applyParsed 自带判重不会重复写库。
+      force: b.force === true,
     });
     if (!out.ok) return err(out.error || '账单同步失败');
     return json(out);
+  }
+  // 从存档重放：用当前业务规则重新派生账单/流水，补齐历史漏掉的数据
+  if (pathname === '/api/mails/replay' && method === 'POST') {
+    const out = mailimport.replayArchive(store, { dryRun: (body || {}).dryRun === true });
+    return json(out);
+  }
+  // 存档概览：让用户确认历史邮件是否已落档（补数据前先看这里）
+  if (pathname === '/api/mails/archive' && method === 'GET') {
+    const list = mailimport.loadArchive(store);
+    return json({ count: list.length, latest: list.slice(-5).map((a) => ({
+      uid: a.uid, subject: a.subject, archivedAt: a.archivedAt,
+      txnCount: (a.parsed && a.parsed.txns || []).length,
+    })) });
   }
   // 同步进度：前端轮询展示阶段与百分比（IMAP 等待期间事件循环空闲，接口可正常响应）
   if (pathname === '/api/mails/progress' && method === 'GET') {

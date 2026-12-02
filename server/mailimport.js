@@ -46,6 +46,40 @@ function getProgress() {
   };
 }
 
+/* 邮件存档：解析结果（含全部原始明细与退款标记）持久化为业务事实源。
+ * 为什么必须存：同步时只把 parsed.txns 清洗后写 consumptions，原始明细被丢弃；
+ * 后来退款/还款识别规则改了，历史邮件已记入 processed 不会重拉，漏掉的数据再也补不回来。
+ * 存档后业务层可随时从原始解析结果重放（replayArchive），规则修一次补一次。
+ * 按 UID 幂等：重复拉取同一封邮件不产生第二条存档。 */
+const ARCHIVE_KEY = 'mailArchive';
+function loadArchive(store) {
+  return store.readArray(ARCHIVE_KEY);
+}
+function archiveMail(store, mail, parsed) {
+  const list = loadArchive(store);
+  const uidKey = String(mail.uid || '');
+  const rec = {
+    uid: uidKey,
+    subject: String(mail.subject || ''),
+    from: String(mail.from || ''),
+    date: String(mail.date || ''),
+    mailbox: String(mail.mailbox || ''),
+    // 存完整解析结果：txns 的原始 refund/signed/desc 都在，业务规则变更可重放
+    parsed: parsed,
+    archivedAt: new Date().toISOString(),
+  };
+  const i = list.findIndex((x) => String(x.uid) === uidKey);
+  const changed = i < 0 || !sameArchive(list[i], rec);
+  if (i >= 0) list[i] = rec; else list.push(rec);
+  if (changed) store.write(ARCHIVE_KEY, list);
+  return { changed, isNew: i < 0 };
+}
+function sameArchive(a, b) {
+  // 内容未变则不重写（避免每天同步都把整块数组落盘）
+  return a && b && a.subject === b.subject && a.from === b.from
+    && JSON.stringify(a.parsed) === JSON.stringify(b.parsed);
+}
+
 /* ---------- 配置 ---------- */
 
 /* 邮箱配置存在 data/imapConfig.json（前端可配置）。
@@ -425,8 +459,9 @@ async function syncBills(store, opts) {
 
   // 先算出「需要排除的已处理 UID」——服务端侧过滤，
   // 已处理过的邮件不必再拉全文（省带宽与时间）。
-  let skipUids = Object.keys(state.processed || {});
-  if (o.retryUnrecognized && state.processed) {
+  // force=true 时不排除：用于重拉历史邮件补齐存档（如补第一次漏掉的退款）。
+  let skipUids = o.force ? [] : Object.keys(state.processed || {});
+  if (!o.force && o.retryUnrecognized && state.processed) {
     // 重新扫描：清掉此前标记为「非账单」的记录
     let cleared = 0;
     for (const k of skipUids) {
@@ -443,8 +478,9 @@ async function syncBills(store, opts) {
   try {
     const r = await imap.fetchUnseen({
       host: cfg.host, port: cfg.port, user: cfg.user, pass: cfg.pass,
-      sinceDays: cfg.unreadOnly ? 0 : cfg.sinceDays,
-      unreadOnly: cfg.unreadOnly,
+      // force 重拉用于补档：必须扫全部历史，否则默认 30 天外的账单永远补不回来
+      sinceDays: (o.force || cfg.unreadOnly) ? 0 : cfg.sinceDays,
+      unreadOnly: o.force ? false : cfg.unreadOnly,
       mailbox: cfg.mailbox,
       subjectKeyword: cfg.subjectKeyword,
       skipUids: skipUids,
@@ -499,8 +535,8 @@ async function syncBills(store, opts) {
       setProgress('parse', '正在解析邮件（' + doneCount + '/' + todo.length + '）', 80 + Math.round(15 * (doneCount / todo.length)));
     }
 
-    // 已处理过 → 跳过（幂等主防线）
-    if (state.processed && state.processed[uidKey]) {
+    // 已处理过 → 跳过（幂等主防线）。force 重拉时仍走入库，但 applyParsed 自带判重不会重复写。
+    if (!o.force && state.processed && state.processed[uidKey]) {
       out.skipped++;
       continue;
     }
@@ -540,6 +576,13 @@ async function syncBills(store, opts) {
       out.failed++;
       out.results.push({ uid: mail.uid, subject, status: 'parse-failed', reason: parsed.reason });
       continue;
+    }
+
+    // 存档：无论是否 force、无论 processed 是否已记，解析成功的邮件先落存档。
+    // 这是补数据的唯一来源——业务规则改了以后从存档重放，不再依赖邮箱是否还有增量。
+    if (!o.dryRun) {
+      const arc = archiveMail(store, mail, parsed);
+      if (arc.isNew) out.archived = (out.archived || 0) + 1;
     }
 
     // 匹配持卡：匹配不到但身份标签齐全的，照常入库、持卡栏留空，等加卡后回填。
@@ -585,6 +628,48 @@ async function syncBills(store, opts) {
   return out;
 }
 
+/* 从存档重放：用当前业务规则重新派生账单与流水。
+ * 为什么需要：退款/还款识别、消费清洗这些规则会迭代；只存最终 consumptions 时，
+ * 规则改了无法回头修正历史数据。存档保留了原始 parsed.txns，重放即可补齐。
+ * 幂等由 applyParsed 的判重保证 —— 已存在的账单/流水不会重复写。
+ * 返回 {ok, rebuilt, archived, created, skipped, failed, results[]} */
+function replayArchive(store, opts) {
+  const o = opts || {};
+  const list = loadArchive(store).slice();
+  const myCards = store.readArray('mycards');
+  const out = { ok: true, rebuilt: 0, archived: list.length, created: 0, skipped: 0, failed: 0, results: [] };
+
+  progress.active = true;
+  progress.percent = 0;
+  setProgress('replay', '从存档重放 ' + list.length + ' 封邮件…', 20);
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (i % 10 === 0 || i === list.length - 1) {
+      setProgress('replay', '从存档重放（' + (i + 1) + '/' + list.length + '）', 20 + Math.round(75 * (i / list.length)));
+    }
+    const parsed = a && a.parsed;
+    if (!parsed || !parsed.ok) { out.failed++; continue; }
+    try {
+      const matched = matchMyCard(myCards, parsed);
+      const actions = applyParsed(store, parsed, matched, {
+        dryRun: !!o.dryRun, mailUid: a.uid,
+      });
+      out.rebuilt++;
+      const created = actions.reduce((n, x) => n + (x.status === 'created' ? (x.added || (x.month ? 1 : 0)) : 0), 0);
+      const skipped = actions.reduce((n, x) => n + ((x.status === 'skip' || x.status === 'skipped') ? (x.skipped || 1) : 0), 0);
+      out.created += created;
+      out.skipped += skipped;
+      out.results.push({ uid: a.uid, subject: a.subject, status: 'ok', actions });
+    } catch (e) {
+      out.failed++;
+      out.results.push({ uid: a.uid, subject: a.subject, status: 'failed', reason: e && e.message });
+    }
+  }
+  setProgress('done', '存档重放完成：新建 ' + out.created + ' 条，跳过 ' + out.skipped + ' 条', 100);
+  progress.active = false;
+  return out;
+}
+
 /* 定时任务入口：静默失败（每 15 分钟一次，不该刷屏）。 */
 async function runScheduledSync(store) {
   const cfg = loadConfig(store.dir);
@@ -601,7 +686,7 @@ async function runScheduledSync(store) {
 }
 
 module.exports = {
-  loadConfig, syncBills, listMailboxes, getProgress, runScheduledSync,
+  loadConfig, syncBills, listMailboxes, getProgress, loadArchive, replayArchive, runScheduledSync,
   matchMyCard, findCardByBankTail, relinkRecords, applyParsed,
   loadState, saveState, statePath, BILL_SUBJECT_HINT,
   loadSavedConfig, saveSavedConfig, configPath,

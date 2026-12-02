@@ -26,32 +26,28 @@ async function fetchMyCards() {
 let testCardId = null;
 
 // 前置：确保库里有一张「笔数刷免」持卡且别名非空（供进度/编辑断言使用）
+// 历史运行会把别名改成「UI编辑后的别名」，旧的幂等判断按「测试卡」找会扑空并复用脏卡
+// （benefits/creditLimit 都为 0），导致权益与预填断言失败。改为每次清掉测试卡重建。
 async function ensureTestCard() {
   const cards = await (await fetch(BASE + '/api/cards')).json();
   const target = cards.find((c) => c.waiverType === '笔数刷免');
   if (!target) return;
+  const TEST_ALIASES = ['测试卡', 'UI编辑后的别名'];
   const mine = await fetchMyCards();
-  // 以别名为准做幂等（历史运行可能已把同名卡的别名改掉）
-  const exist = mine.find((m) => m.alias === '测试卡');
-  if (exist) {
-    if (exist.cardId !== target.id) {
-      await fetch(BASE + '/api/mycards/' + exist.id, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cardId: target.id }),
-      });
+  for (const m of mine) {
+    if (TEST_ALIASES.includes(m.alias)) {
+      await fetch(BASE + '/api/mycards/' + m.id, { method: 'DELETE' });
     }
-    testCardId = exist.id;
-    return;
   }
+  // 新卡从卡种继承 benefits，并显式给 creditLimit 供编辑预填断言
   const created = await (await fetch(BASE + '/api/mycards', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cardId: target.id, alias: '测试卡', feeMonth: 3, feeDay: 15 }),
+    body: JSON.stringify({
+      cardId: target.id, alias: '测试卡', feeMonth: 3, feeDay: 15,
+      creditLimit: 10000, benefits: target.benefits,
+    }),
   })).json();
   testCardId = created.id;
-  await fetch(BASE + '/api/mycards', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cardId: target.id, alias: '测试卡', feeMonth: 3, feeDay: 15 }),
-  });
 }
 
 async function main() {

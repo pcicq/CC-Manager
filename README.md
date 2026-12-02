@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.3 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.3
+docker build -t cc-manager:1.4.4 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.4
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -481,12 +481,13 @@ node tools/consumptions-test.js      # 本地 mock 服务 + 临时数据目录�
 node tools/billimport-test.js        # 本地 mock 服务 + 临时数据目录，直接跑（PDF 用例样本缺失时跳过）
 node tools/pdfbill-test.js           # 真实中行 PDF 样本，直接跑
 
-npm i -g jsdom                       # ui-test 需要 jsdom
+npm i                                # jsdom 是 devDependencies，仅供 ui-test 使用
 node server/index.js &               # 先起服务
-NODE_PATH=<jsdom所在node_modules> node tools/ui-test.js
+node tools/ui-test.js                # 直接跑，无需 NODE_PATH
 ```
 
 > `ui-test` 默认连 `localhost:3000`，端口不同时用 `TEST_PORT=3311` 指定。
+> jsdom 只在 `devDependencies`，Dockerfile 不 COPY `node_modules`，**容器运行时仍是零依赖**。
 > 各套脚本结尾都会打印「通过 N/M 项」，便于直接核对断言总数。
 
 ## API 摘要

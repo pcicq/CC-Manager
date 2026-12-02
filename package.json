@@ -1,6 +1,6 @@
 {
   "name": "cc-manager",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "CC-Manager — 信用卡管理工具（Docker 版）：卡种数据库 + 我的持卡 + 消费/权益记录 + 年费到期提醒",
   "main": "server/index.js",
   "scripts": {
@@ -10,5 +10,8 @@
     "node": ">=24"
   },
   "license": "MIT",
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "jsdom": "^31.0.1"
+  }
 }

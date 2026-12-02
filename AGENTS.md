@@ -4,7 +4,7 @@
 CC-Manager 是信用卡管理工具（Docker 版）：卡种数据库 + 我的持卡 + 消费/权益记录 + 年费到期提醒，并能从 QQ 邮箱同步信用卡账单邮件到账单流水与消费记录。
 
 ## Tech Stack
-- Node.js >= 24，原生 `http` 模块，**零 npm 依赖**
+- Node.js >= 24，原生 `http` 模块，**运行时零 npm 依赖**；`jsdom` 仅作为 `devDependencies` 供 `tools/ui-test.js` 用，不进容器
 - 业务数据落 `data/cc-manager.db`（Node 内置 `node:sqlite`，KV 表）；邮箱配置/同步状态仍为独立 JSON 文件；IMAP4 客户端、MIME 解码、PDF 文本提取均为手写实现
 - 容器基于 `node:24-alpine`，单阶段构建，无 `node_modules`
 
@@ -23,10 +23,11 @@ CC-Manager 是信用卡管理工具（Docker 版）：卡种数据库 + 我的�
 - `node tools/mailimport-test.js`：同步链路测试（含 dryRun/幂等）
 - `node tools/billimport-test.js`：账单文件导入测试（TXT/EML/PDF、dryRun、幂等、`source=file`）
 - `node tools/mailread-test.js` / `mailunrecognized-test.js`：邮件解析与未识别扫描
+- `npm i` 后 `node tools/ui-test.js`：UI 逻辑自动化（需先启动服务、依赖 jsdom 开发依赖）
 - 其他 `node tools/*-test.js` 按文件名运行
 
 ## Working Rules
-- 零 npm 依赖是硬约束；新增能力优先用 Node 内置模块实现，不改 `package.json`
+- 运行时零 npm 依赖是硬约束；新增能力优先用 Node 内置模块实现。jsdom 是唯一例外，且限定在 `devDependencies`（`tools/ui-test.js` 用），Dockerfile 不 COPY node_modules，容器仍零依赖
 - 存储层是 SQLite KV 表（`kv` / `kv_bad`），`Store` API 保持不变；新增数据集无需改表结构
 - `imapConfig.json` / `mailState.json` 由同步模块直接 fs 读写，不迁进 SQLite（迁移会丢配置与幂等状态）
 - 中文注释，只解释「为什么」；复用已有函数与命名风格，不新建重复模块

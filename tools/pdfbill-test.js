@@ -19,6 +19,7 @@ const { Store } = require('../server/db');
 
 const SAMPLE = path.join(os.homedir(), 'Downloads', '中国银行信用卡电子合并账单2026年11月账单.PDF');
 const SAMPLE_ICBC = path.join(os.homedir(), 'Downloads', '2026年8月信用卡账单_202612022340031014741161.pdf');
+const SAMPLE_CITIC_17 = path.join(os.homedir(), 'Documents', '中信', '2017年中信信用卡账单_2017_4617519_41_20261130235516.pdf');
 const SAMPLE_CITIC_21 = path.join(os.homedir(), 'Documents', '中信', '2021年中信信用卡账单_2021_4617519_49_20261130235518.pdf');
 const SAMPLE_CITIC_23 = path.join(os.homedir(), 'Documents', '中信', '2023年中信信用卡账单_2023_4617519_53_20261130235519.pdf');
 const SAMPLE_CITIC_24 = path.join(os.homedir(), 'Documents', '中信', '2024年中信信用卡账单_2024_4617519_55_20261130235520.pdf');
@@ -205,6 +206,7 @@ function makePdfMail(uid, buf, from, subject) {
   console.log('');
   console.log('=== 7. 中信年度账单：按字体解码 + 多期解析 ===');
   const citicCases = [
+    ['2017', SAMPLE_CITIC_17, 7, '2017-06', 101.29, '2017-07-01', 20],
     ['2021', SAMPLE_CITIC_21, 12, '2021-01', 4579.6, '2021-01-31', 70],
     ['2023', SAMPLE_CITIC_23, 11, '2023-01', 263.81, '2023-01-31', 100],
     ['2024', SAMPLE_CITIC_24, 12, '2024-01', 1310.01, '2024-02-07', 100],
@@ -232,13 +234,16 @@ function makePdfMail(uid, buf, from, subject) {
     check(year + ' 明细非空', all.length >= minTxns, String(all.length));
     check(year + ' 负数标退款', all.some((t) => t.refund), '');
     check(year + ' 还款由入库层排除', all.some((t) => t.refund && /还款/.test(t.desc)), '');
-    if (year === '2021') {
-      // 2021 账单混有旧卡 8953 与新卡 9120：原文确有两种尾号，
-      // 解析后必须全部归一到新卡，不能把一个账户拆成两张卡。
-      check('2021 原文含旧卡 8953', clines.some((l) => /8953/.test(l)), '');
-      check('2021 每期卡尾均归一为 9120',
+    if (year === '2017' || year === '2021') {
+      // 年度账单混有旧卡与新卡：原文确有两种尾号，解析后必须全部归一到新卡，
+      // 不能把一个账户拆成多张卡。
+      const oldTail = year === '2017' ? '0813' : '8953';
+      check(year + ' 原文含旧卡 ' + oldTail, clines.some((l) => l.indexOf(oldTail) >= 0), '');
+      check(year + ' 每期卡尾均归一为 9120',
         cr.periods.every((p) => p.cardTail === '9120'),
         JSON.stringify(cr.periods.map((p) => p.cardTail)));
+    }
+    if (year === '2021') {
       check('2021 原文含千分位交易金额', clines.indexOf('2,278.98') >= 0, '');
       check('2021 千分位大额交易解析', all.some((t) => t.amount === 2278.98), '');
     }

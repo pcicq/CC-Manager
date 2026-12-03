@@ -1053,9 +1053,10 @@ function citicDate(s) {
   return '';
 }
 
-/* 中信旧卡换新卡：2021 年度账单同一账户会同时出现旧卡 8953 与新卡 9120，
- * 不归一会把一个账户的账单拆成两张卡。历史账单统一按新卡归集。 */
-const CITIC_TAIL_ALIAS = { 8953: '9120' };
+/* 中信旧卡换新卡：年度账单同一账户会同时出现旧卡 0813/8953 与新卡 9120，
+ * 不归一会把一个账户的账单拆成多张卡。历史账单统一按新卡归集。
+ * 0813 必须写成字符串键：数字字面量前导 0 在严格模式下是非法八进制。 */
+const CITIC_TAIL_ALIAS = { 8953: '9120', '0813': '9120' };
 function normalizeCiticTail(t) {
   const s = String(t || '').replace(/\D/g, '').slice(-4);
   return CITIC_TAIL_ALIAS[s] || s;

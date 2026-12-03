@@ -19,6 +19,8 @@ const { Store } = require('../server/db');
 
 const SAMPLE = path.join(os.homedir(), 'Downloads', '中国银行信用卡电子合并账单2026年11月账单.PDF');
 const SAMPLE_ICBC = path.join(os.homedir(), 'Downloads', '2026年8月信用卡账单_202612022340031014741161.pdf');
+const SAMPLE_CITIC_23 = path.join(os.homedir(), 'Documents', '中信', '2023年中信信用卡账单_2023_4617519_53_20261130235519.pdf');
+const SAMPLE_CITIC_24 = path.join(os.homedir(), 'Documents', '中信', '2024年中信信用卡账单_2024_4617519_55_20261130235520.pdf');
 const SUBJECT = '中国银行信用卡电子账单2026年11月账单';
 const FROM = 'boczhanddan@bankofchina.com';
 
@@ -196,6 +198,58 @@ function makePdfMail(uid, buf, from, subject) {
         if (isrv && isrv.close) await isrv.close();
         fs.rmSync(idir, { recursive: true, force: true });
       }
+    }
+  }
+
+  console.log('');
+  console.log('=== 7. 中信年度账单：按字体解码 + 多期解析 ===');
+  const citicCases = [
+    ['2023', SAMPLE_CITIC_23, 11, '2023-01', 263.81, '2023-01-31'],
+    ['2024', SAMPLE_CITIC_24, 12, '2024-01', 1310.01, '2024-02-07'],
+  ];
+  for (const [year, sample, periodCount, firstMonth, firstAmount, firstDue] of citicCases) {
+    if (!fs.existsSync(sample)) { console.log('⚠️ 中信 ' + year + ' 样本不存在，跳过'); continue; }
+    const cbuf = fs.readFileSync(sample);
+    const clines = pdftext.extractLinesByFont(cbuf);
+    check(year + ' 按字体解码出中文', clines.some((l) => l === '账单日'), String(clines.length));
+    check(year + ' 金额无串字', clines.indexOf(String(firstAmount)) >= 0, String(firstAmount));
+    const cr = mb.parseBillPdf(cbuf, { mail: { subject: year + '年中信信用卡账单.pdf', from: 'bill@citicbank.com' } });
+    check(year + ' 解析成功', cr.ok === true, cr.reason);
+    check(year + ' 期数 ' + periodCount, cr.periods && cr.periods.length === periodCount,
+      cr.periods && String(cr.periods.length));
+    check(year + ' 首期月份', cr.periods && cr.periods[0].month === firstMonth,
+      cr.periods && cr.periods[0].month);
+    check(year + ' 首期金额', cr.periods && cr.periods[0].amount === firstAmount,
+      String(cr.periods && cr.periods[0].amount));
+    check(year + ' 首期到期日', cr.periods && cr.periods[0].dueDate === firstDue,
+      cr.periods && cr.periods[0].dueDate);
+    check(year + ' 卡尾 9120', cr.cardTail === '9120', cr.cardTail);
+    const all = cr.periods ? cr.periods.reduce((a, p) => a.concat(p.txns), []) : [];
+    check(year + ' 明细非空', all.length > 100, String(all.length));
+    check(year + ' 负数标退款', all.some((t) => t.refund), '');
+    check(year + ' 还款由入库层排除', all.some((t) => t.refund && /还款/.test(t.desc)), '');
+  }
+
+  console.log('');
+  console.log('=== 8. 中信 dryRun 入库：每期一条账单、不写库 ===');
+  if (fs.existsSync(SAMPLE_CITIC_24)) {
+    const cdir = fs.mkdtempSync(path.join(os.tmpdir(), 'citicbill-'));
+    const cstore = new Store(cdir);
+    try {
+      const cbuf = fs.readFileSync(SAMPLE_CITIC_24);
+      const cr = mb.parseBillPdf(cbuf, { mail: { subject: '2024年中信信用卡账单.pdf', from: 'bill@citicbank.com' } });
+      cr.bank = '中信银行';
+      const acts = mailimport.applyParsed(cstore, cr, null, {
+        dryRun: true, source: 'file', sourceFile: '2024年中信信用卡账单.pdf',
+      });
+      check('12 期各生成一条账单动作', acts.filter((a) => a.type === 'bill').length === 12,
+        String(acts.filter((a) => a.type === 'bill').length));
+      check('流水动作 12 条', acts.filter((a) => a.type === 'consumptions').length === 12,
+        String(acts.filter((a) => a.type === 'consumptions').length));
+      check('dryRun 不写账单', cstore.readArray('bills').length === 0, '');
+      check('dryRun 不写流水', cstore.readArray('consumptions').length === 0, '');
+    } finally {
+      fs.rmSync(cdir, { recursive: true, force: true });
     }
   }
 

@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.11 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.11
+docker build -t cc-manager:1.4.12 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.12
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -365,8 +365,15 @@ IMAP_ENABLED=1
 | 广发 | `creditcard@cgbchina.com.cn` | 一行一笔，`(消费)/(还款)/(退款)` 写在括号里 | 正数=消费；还款/退款负数标记跳过 | 去类型前缀与货币单位 |
 | 招商 | `ccsvc@message.cmbchina.com` | 纵向表格，交易日/摘要/金额/卡尾各占一行，日期仅 MMDD | 年份取账单月份；正数=消费、负数=还款 | 去 CN 国家码与商家序号 |
 | 中国银行 | PDF 附件 | FlateDecode 流解压 + ToUnicode CMap | 交易日聚合 | 去页码 |
+| 中信 | PDF 附件（年度账单） | 按字体资源分别解码 ToUnicode CMap | 一份 PDF 拆 11~12 期，每期一条账单；负数标退款、还款入账排除 | 去主卡前缀 |
 
-> 三家银行的发件人、版式特征、解析入口、清洗规则集中在 `server/mailbill.js` 的 `BILL_TEMPLATES` 注册表。
+**中信年度账单**：一份 PDF 含全年 11~12 期。`server/pdftext.js` 的 `extractLinesByFont()`
+按页面字体资源把 F1~Fn 绑到各自的 ToUnicode CMap 再解码 —— 通用做法把所有 CMap 合成一张表，
+相同 CID 在不同字体子集里互相覆盖（2023-01-31 被解成 `4245/23/53`）。
+导入时按期拆成多条账单，交易明细归入各自月份；「银联入账/…」等还款入账不进流水，
+负数商户交易作为退款冲减消费。
+
+> 各家银行的发件人、版式特征、解析入口、清洗规则集中在 `server/mailbill.js` 的 `BILL_TEMPLATES` 注册表。
 > 解析分派与消费明细清洗都按模板走，避免通用规则在不同银行间串台；**新增银行只需在注册表加一条模板**，
 > 不改解析骨架。模板需「发件人 + 版式特征」双命中才生效，否则回退通用解析。
 
@@ -462,7 +469,7 @@ DATA_DIR=./data node server/index.js
 | `tools/mailconfig-test.js` | 前端邮箱配置：保存生效、**授权码只回掩码**、掩码串视为不修改、环境变量预置时锁定、**主题关键词配置与清空**、**sinceDays=0 配置与越界钳制** | 48 |
 | `tools/consumptions-test.js` | 全局消费记录：`cleanMailTxn()` 去噪与渠道/分类推断、`/api/consumptions` 跨卡汇总与筛选、日期倒序、排除笔数型、**明细逐条落库与银行/卡尾/邮件 UID 闭环字段** | 21 |
 | `tools/billimport-test.js` | 账单文件导入：参数校验与大小上限、TXT/EML/PDF 三种格式、**模板命中与银行覆盖**、dryRun 不写库、重复导入幂等、`source=file` 筛选、无匹配卡拦截 | 41 |
-| `tools/pdfbill-test.js` | PDF 附件账单：文本提取、金额/还款日/卡尾解析、MIME 附件还原、端到端入库 | 23 |
+| `tools/pdfbill-test.js` | PDF 附件账单：文本提取、金额/还款日/卡尾解析、MIME 附件还原、端到端入库、中信年度多期 | 26 |
 | `tools/ui-test.js` | 前端逻辑：页面渲染、抽屉、记一笔、补录、权益超限拦截、编辑持卡、卡种库、主题切换、**合并账单组交互（含成员移出）** | 75 |
 
 ```bash
@@ -476,7 +483,7 @@ node tools/mailimport-test.js        # 本地模拟 IMAP + 临时数据目录，
 node tools/mailconfig-test.js        # 纯逻辑，直接跑
 node tools/consumptions-test.js      # 本地 mock 服务 + 临时数据目录，直接跑
 node tools/billimport-test.js        # 本地 mock 服务 + 临时数据目录，直接跑（PDF 用例样本缺失时跳过）
-node tools/pdfbill-test.js           # 真实中行 PDF 样本，直接跑
+node tools/pdfbill-test.js           # 真实 PDF 样本（中行/工行/中信，缺失时跳过对应用例）
 
 npm i                                # jsdom 是 devDependencies，仅供 ui-test 使用
 node server/index.js &               # 先起服务

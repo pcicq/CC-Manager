@@ -50,6 +50,7 @@ CC-Manager 是信用卡管理工具（Docker 版）：卡种数据库 + 我的�
 ## Done Criteria
 - 相关 `node tools/*-test.js` 全部通过
 - 中行 PDF 样本实测能提取出金额、到期还款日、账单日、卡尾号
+- 中信年度 PDF 样本实测按期拆出账单与明细且不串字：多套字体 CMap 必须按 `extractLinesByFont()` 分字体解码，不能合并成一张表
 - `dryRun` 不写库、重复拉取不重复导入、同卡同月账单唯一
 - 无新增 npm 依赖，无密钥硬编码，改动文件最小化
 

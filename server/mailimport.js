@@ -309,6 +309,18 @@ function matchMyCard(myCards, parsed) {
  */
 function applyParsed(store, parsed, matched, opts) {
   const o = opts || {};
+  // 年度账单（中信）：一份 PDF 含 11~12 期。每期独立生成账单与流水，
+  // 用每期字段覆盖主字段后递归复用同一条入库链路，最后汇总动作返回。
+  if (Array.isArray(parsed.periods) && parsed.periods.length) {
+    const all = [];
+    for (const p of parsed.periods) {
+      const one = Object.assign({}, parsed, p);
+      // 子期对象不能继承 periods，否则递归永远停不下来
+      delete one.periods;
+      all.push(...applyParsed(store, one, matched, o));
+    }
+    return all;
+  }
   const actions = [];
   // matched=null 是正常路径：账单先按银行+尾号入库，持卡栏留空，后续加卡自动回填。
   const matchedCard = matched && matched.card ? matched.card : null;
@@ -358,7 +370,8 @@ function applyParsed(store, parsed, matched, opts) {
   // 清洗后入库：去噪备注 + 推断渠道/分类 + 标记来源，供「消费记录」页统一呈现。
   // 退款进流水（type='refund'）；还款是归还欠款，不是消费也不是退款，直接排除不统计。
   // 解析器统一用 refund 标记逆向交易，这里按原始摘要二次区分退款与还款。
-  const REPAY_WORDS = /还款|转账|存入|扣款|自助终端/;
+  // 「银联入账/持卡人/时间」是中信账单里的还款入账，同样不是消费或退款
+  const REPAY_WORDS = /还款|转账|存入|扣款|自助终端|银联入账/;
   const txns = [];
   let repayments = 0;
   for (const t of (parsed.txns || [])) {

@@ -1567,6 +1567,9 @@ async function handle(method, pathname, url, body, req) {
         amount: parsed.amount, month: parsed.month,
         dueDate: parsed.dueDate || '', cardTail: parsed.cardTail || '',
         txnCount: (parsed.txns || []).length,
+        // 年度账单（中信）有多期：主字段是最新一期，这两项给出全局规模
+        periodCount: (parsed.periods || []).length,
+        periodTxnCount: (parsed.periods || []).reduce((s, p) => s + (p.txns || []).length, 0),
       },
       actions,
     });

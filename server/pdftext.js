@@ -164,4 +164,106 @@ function extractLines(buf) {
   return lines;
 }
 
-module.exports = { extractLines, inflateStreams, parseCMap, decodeHexString, decodeLiteralString };
+/* 按字体分别解码 PDF 文本行。
+ * 为什么需要：中信年度账单一份 PDF 内含 11~12 套 ToUnicode CMap（每几页换一组字体子集），
+ * 相同 CID 在不同字体里映射到不同字符。通用 extractLines 把所有 CMap 合成一张表，
+ * 后加载的覆盖前面的，数字会系统性偏移（2023-01-31 被解成 4245/23/53）。
+ * 这里按页面资源把 F1~Fn 绑到各自的 CMap，内容流遇到 /Fx ... Tf 就切到对应映射，
+ * 从源头消除串字；只在中信版式调用，不动通用逻辑，避免影响工行/中行/招行。 */
+function extractLinesByFont(buf) {
+  const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf || ''), 'latin1');
+  const s = raw.toString('latin1');
+
+  // 逐个 PDF 对象存起来：页面资源、字体、ToUnicode、内容流都靠对象号互相关联。
+  const objs = new Map();
+  const objRe = /(\d+)\s+(\d+)\s+obj\b([\s\S]*?)endobj/g;
+  let om;
+  while ((om = objRe.exec(s))) objs.set(Number(om[1]), om[3]);
+  if (!objs.size) return [];
+
+  /* 取某个对象里的 stream 并解压。
+   * 字节按 latin1 还原，避免把 PDF 二进制当 UTF-8 截断。
+   * 未压缩流（ToUnicode 也可能是明文）直接返回原文。 */
+  function inflateObjStream(body) {
+    const sm = /stream\r?\n([\s\S]*?)endstream/.exec(body || '');
+    if (!sm) return null;
+    const data = sm[1].replace(/\r?\n$/, '');
+    try { return zlib.inflateSync(Buffer.from(data, 'latin1')).toString('latin1'); }
+    catch (e) { return sm[1]; }
+  }
+
+  const cmapCache = new Map();
+  /* 字体对象（Type0）通过 /ToUnicode 指向 CMap 流；Type1/无映射字体返回空表，
+   * 此时 decodeHexString 会退回低字节 ASCII，英文与数字仍可读。 */
+  function cmapForFont(fontObjNum) {
+    if (cmapCache.has(fontObjNum)) return cmapCache.get(fontObjNum);
+    const body = objs.get(fontObjNum) || '';
+    const tu = /\/ToUnicode\s+(\d+)\s+\d+\s+R/.exec(body);
+    let map = null;
+    if (tu) {
+      const t = inflateObjStream(objs.get(Number(tu[1])) || '');
+      if (t) map = parseCMap([t]);
+    }
+    cmapCache.set(fontObjNum, map);
+    return map;
+  }
+
+  const EMPTY = new Map();
+  const pages = [];
+  for (const [num, body] of objs) {
+    if (!/\/Type\s*\/Page\b/.test(body)) continue;
+    const fontMap = new Map();
+    const fd = /\/Font\s*<<([\s\S]*?)>>/.exec(body);
+    if (fd) {
+      const fRe = /\/([A-Za-z0-9]+)\s+(\d+)\s+\d+\s+R/g;
+      let fm;
+      while ((fm = fRe.exec(fd[1]))) fontMap.set(fm[1], cmapForFont(Number(fm[2])) || EMPTY);
+    }
+    // 中信 2023 的 /Contents 是单个引用，2024 是数组；两种都要收。
+    const contentObjs = [];
+    const cm = /\/Contents\s+(\d+)\s+\d+\s+R/.exec(body);
+    if (cm) contentObjs.push(Number(cm[1]));
+    else {
+      const ca = /\/Contents\s*\[([\s\S]*?)\]/.exec(body);
+      if (ca) {
+        const cRe = /(\d+)\s+\d+\s+R/g;
+        let cm2;
+        while ((cm2 = cRe.exec(ca[1]))) contentObjs.push(Number(cm2[1]));
+      }
+    }
+    pages.push({ num, fontMap, contentObjs });
+  }
+  pages.sort((a, b) => a.num - b.num);
+
+  // 每次循环重置 lastIndex：/g 正则跨内容流共享游标会漏掉后续页面的文本。
+  const ops = /\/([A-Za-z0-9]+)\s+[\d.]+\s+Tf|<([0-9a-fA-F]+)>\s*Tj|\(((?:[^)\\]|\\.)*)\)\s*Tj|\[([\s\S]*?)\]\s*TJ/g;
+  const lines = [];
+  for (const p of pages) {
+    for (const co of p.contentObjs) {
+      const t = inflateObjStream(objs.get(co) || '');
+      if (!t || !/Tj|TJ/.test(t)) continue;
+      let cur = EMPTY;
+      ops.lastIndex = 0;
+      let m;
+      while ((m = ops.exec(t))) {
+        if (m[1]) { cur = p.fontMap.get(m[1]) || EMPTY; continue; }
+        let line = '';
+        if (m[2]) line = decodeHexString(m[2], cur);
+        else if (m[3] !== undefined) line = decodeLiteralString(m[3], cur);
+        else if (m[4]) {
+          const parts = m[4].match(/<([0-9a-fA-F]+)>|\(((?:[^)\\]|\\.)*)\)/g) || [];
+          line = parts.map((x) => x[0] === '<'
+            ? decodeHexString(x.slice(1, -1), cur)
+            : decodeLiteralString(x.slice(1, -1), cur)).join('');
+        }
+        line = line.replace(/\s+/g, ' ').trim();
+        if (line) lines.push(line);
+      }
+    }
+  }
+  return lines;
+}
+
+module.exports = {
+  extractLines, extractLinesByFont, inflateStreams, parseCMap, decodeHexString, decodeLiteralString,
+};

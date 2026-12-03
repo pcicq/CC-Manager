@@ -710,6 +710,16 @@ const BILL_TEMPLATES = [
       .replace(/\s+[\d,]+\.\d{2}\/RMB(?:\([^)]*\))?$/, '').trim(),
     parse: (ctx) => parseIcbcPdf(ctx.all, ctx.result, ctx.defaultYear),
   },
+  {
+    bank: '中信银行',
+    from: /citicbank|citic/i,
+    // 文件导入没有真实发件人：用样本地址让「发件人+版式」双命中仍能走专用解析
+    sampleFrom: 'bill@citicbank.com',
+    // 中信年度账单正文只有「请查收」，要素全在 PDF；模板 format 只用于邮件正文兜底。
+    format: (body) => /账单日/.test(body) && /本期应还/.test(body),
+    clean: (s) => s.replace(/^主卡[：:].*$/, '').trim(),
+    parse: (ctx) => parseCiticPdf(ctx.all, ctx.result),
+  },
 ];
 
 /* 按发件人 + 版式特征匹配模板；未命中专用模板时返回 null，走通用解析 */
@@ -1033,6 +1043,114 @@ function parseIcbcPdf(lines, result, defaultYear) {
   result.ok = result.amount != null;
 }
 
+/* 中信账单日期：2023 版是 2023-01-31，2024 版是 20231220，统一成 YYYY-MM-DD。 */
+function citicDate(s) {
+  const t = String(s || '').trim();
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(t);
+  if (m) return m[1] + '-' + pad2(m[2]) + '-' + pad2(m[3]);
+  m = /^(\d{4})(\d{2})(\d{2})$/.exec(t);
+  if (m) return m[1] + '-' + m[2] + '-' + m[3];
+  return '';
+}
+
+/* 中信交易明细是纵向块：交易日 / 记账日 / 卡尾 / 描述(可跨行) / 币种 / 金额 / 币种 / 金额。
+ * 只认「日期 + 日期 + 4 位卡尾」这个起点，避免把账单头部的金额或说明文字当交易。
+ * 负数按退款标记（含「还款」的由 applyParsed 二次识别后排除）。 */
+function parseCiticTxns(seg) {
+  const txns = [];
+  const seen = new Set();
+  const CUR = /^(?:RMB|CNY|USD|HKD)\s*$/;
+  for (let i = 0; i < seg.length; i++) {
+    const d = citicDate(seg[i]);
+    if (!d || !citicDate(seg[i + 1]) || !/^\d{4}$/.test(String(seg[i + 2] || '').trim())) continue;
+    let j = i + 3;
+    const desc = [];
+    while (j < seg.length && j - i < 20 && !CUR.test(String(seg[j]).trim())) {
+      desc.push(String(seg[j]).trim());
+      j++;
+    }
+    if (j >= seg.length || j - i >= 20 || !CUR.test(String(seg[j]).trim())) continue;
+    const am = /^(-?\d+\.\d{2})$/.exec(String(seg[j + 1] || '').trim());
+    if (!am) continue;
+    const amount = Number(am[1]);
+    const note = desc.join('').trim();
+    const key = d + '|' + Math.abs(amount) + '|' + note;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    txns.push({ date: d, amount: Math.abs(amount), refund: amount < 0, desc: note });
+    i = j + 1;
+  }
+  return txns;
+}
+
+/* 中信年度账单：一份 PDF 含全年 11~12 期，每期都有账单日 / 到期日 / 应还款额 / 独立明细。
+ * 文本必须由 pdftext.extractLinesByFont 按字体分别解码 —— 多套 CMap 合并会串字。
+ * 每期作为独立 period 返回，applyParsed 逐期生成账单与流水；主字段取最新一期。 */
+function parseCiticPdf(lines, result) {
+  const starts = [];
+  lines.forEach((l, i) => { if (String(l).trim() === '账单日') starts.push(i); });
+  if (!starts.length) {
+    result.reason = '中信账单未识别到账单日';
+    return;
+  }
+  const periods = [];
+  for (let k = 0; k < starts.length; k++) {
+    const seg = lines.slice(starts[k], k + 1 < starts.length ? starts[k + 1] : lines.length);
+    const head = seg.slice(0, 60);
+
+    // 账单日取头部第一个日期；到期日优先用「到期还款日：2023年01月31日」整行，
+    // 2023 版标签与值分离，2024 版才有独立 YYYY-MM-DD 行，兜底取第二个日期。
+    const dates = [];
+    for (const l of head) {
+      const d = citicDate(l);
+      if (d && dates.indexOf(d) < 0) dates.push(d);
+    }
+    let due = '';
+    for (const l of head) {
+      const m = /到期还款日[：:]\s*(\d{4})年(\d{1,2})月(\d{1,2})日/.exec(String(l));
+      if (m) { due = m[1] + '-' + pad2(m[2]) + '-' + pad2(m[3]); break; }
+    }
+
+    // 头部前两个严格金额依次为「本期应还款总额」「本期最低还款额」；
+    // 两种版式标签与值的间距不同，但顺序一致，按值取比按标签跨行找更稳。
+    const money = [];
+    for (const l of head) {
+      const m = /^(-?\d+\.\d{2})$/.exec(String(l).trim());
+      if (m) money.push(Number(m[1]));
+    }
+
+    // 卡号行形如 6229-19**-****-9120 / 6229-19-****-**9120：含掩码且以 4 位结尾。
+    let cardTail = '';
+    for (const l of head) {
+      const t = String(l).trim();
+      if (/\*{2,}/.test(t) && /\d{4}\s*$/.test(t)) { cardTail = t.slice(-4); break; }
+    }
+
+    periods.push({
+      statementDate: dates[0] || '',
+      dueDate: due || dates[1] || '',
+      amount: money.length ? money[0] : null,
+      minimumPayment: money.length > 1 ? money[1] : null,
+      month: monthOf(dates[0] || ''),
+      cardTail,
+      txns: parseCiticTxns(seg),
+    });
+  }
+  const last = periods[periods.length - 1];
+  result.amount = last ? last.amount : null;
+  result.month = last ? last.month : '';
+  result.statementDate = last ? last.statementDate : '';
+  result.dueDate = last ? last.dueDate : '';
+  result.cardTail = last ? last.cardTail : '';
+  result.minimumPayment = last ? last.minimumPayment : null;
+  // 明细只放在 periods 里：若同时塞进 result.txns，applyParsed 会把最新一期再入一遍。
+  result.txns = [];
+  result.periods = periods;
+  result.bank = '中信银行';
+  result.reason = result.amount == null ? '中信账单未识别到应还款总额' : '';
+  result.ok = result.amount != null;
+}
+
 /* 解析 PDF 附件账单。
  * buf: PDF 字节；opts.mail: 原邮件，用于推断银行（发件人/主题）。
  * 返回结构与 parseBillMail 一致，source 标记为 'pdf'。 */
@@ -1072,6 +1190,17 @@ function parseBillPdf(buf, opts) {
   if (icbcTpl && icbcTpl.from.test(String(mail.from || '')) && icbcTpl.format(joined)) {
     icbcTpl.parse({ all: lines, result, defaultYear });
     return result;
+  }
+  // 中信年度账单：通用提取器会因多套字体 CMap 串字，必须按字体分别解码。
+  // 文件导入时 subject 是文件名（含「中信」）、from 是模板 sampleFrom，二者都能命中。
+  if (/citic/i.test(String(mail.from || '')) || /中信/.test(String(mail.subject || ''))) {
+    const clines = pdftext.extractLinesByFont(buf);
+    const ctext = clines.join('\n');
+    if (/账单日/.test(ctext) && /本期应还款总额/.test(ctext)) {
+      const citicTpl = BILL_TEMPLATES.find((t) => t.bank === '中信银行');
+      if (citicTpl) citicTpl.parse({ all: clines, lines: clines, result, defaultYear });
+      return result;
+    }
   }
 
   const rawAmount = valueFromLines(lines, '本期人民币欠款总计', 10, firstStrictAmount)

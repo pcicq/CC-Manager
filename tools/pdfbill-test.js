@@ -71,6 +71,17 @@ function makePdfMail(uid, buf, from, subject) {
 }
 
 (async () => {
+  console.log('=== 0. 银行名统一：不带「中国」前缀，才能与持卡库匹配 ===');
+  check('工行发件人推断为 工商银行',
+    mb.guessBank({ from: 'bill@icbc.com.cn' }, '') === '工商银行',
+    mb.guessBank({ from: 'bill@icbc.com.cn' }, ''));
+  check('建行发件人推断为 建设银行',
+    mb.guessBank({ from: 'bill@ccb.com' }, '') === '建设银行',
+    mb.guessBank({ from: 'bill@ccb.com' }, ''));
+  check('工行真实主题仍可推断（含中国二字）',
+    mb.guessBank({ subject: '中国工商银行信用卡电子账单' }, '') === '工商银行',
+    mb.guessBank({ subject: '中国工商银行信用卡电子账单' }, ''));
+
   if (!fs.existsSync(SAMPLE)) {
     console.log('⚠️ 样本不存在，跳过 PDF 用例：' + SAMPLE);
   } else {
@@ -155,6 +166,7 @@ function makePdfMail(uid, buf, from, subject) {
       check('工行 PDF 金额行可提取', ilines.indexOf('429.28/RMB') >= 0, '');
       const ir = mb.parseBillPdf(ibuf, { mail: { subject: '中国工商银行信用卡电子账单', from: 'bill@icbc.com.cn' } });
       check('工行解析成功', ir.ok === true, ir.reason);
+      check('工行银行名不带中国', ir.bank === '工商银行', ir.bank);
       check('工行应还款额 429.28', ir.amount === 429.28, String(ir.amount));
       check('工行最低还款额 42.93', ir.minimumPayment === 42.93, String(ir.minimumPayment));
       check('工行账单月 2026-08', ir.month === '2026-08', ir.month);

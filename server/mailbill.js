@@ -699,7 +699,7 @@ const BILL_TEMPLATES = [
     clean: (s) => s.replace(/\s+\d+\s*(?:\/\s*共?\s*\d+\s*页?|页(?:\s*\/\s*共?\s*\d+\s*页?)?)$/, '').trim(),
   },
   {
-    bank: '中国工商银行',
+    bank: '工商银行',
     from: /icbc/i,
     // 文件导入没有发件人，用样本地址让「发件人 + 版式」双命中仍生效
     sampleFrom: 'bill@icbc.com.cn',
@@ -856,8 +856,8 @@ const BANK_HINTS = [
   { bank: '招商银行', re: /cmbchina|cmb\.com|cmbchina\.com/i },
   { bank: '交通银行', re: /bankcomm|commbank/i },
   { bank: '农业银行', re: /abchina|abc\.com/i },
-  { bank: '中国工商银行', re: /icbc/i },
-  { bank: '中国建设银行', re: /ccb\.com|ccbchina/i },
+  { bank: '工商银行', re: /icbc/i },
+  { bank: '建设银行', re: /ccb\.com|ccbchina/i },
   { bank: '中国银行', re: /boc\.cn|bankofchina|bank-of-china/i },
   { bank: '中信银行', re: /citicbank|citic/i },
   { bank: '浦发银行', re: /spdb\.com|spdb/i },
@@ -1037,7 +1037,7 @@ function parseIcbcPdf(lines, result, defaultYear) {
   }
   const cardLine = lines.find((l) => /^\d{4}\s*牡丹/.test(String(l).trim()));
   result.cardTail = cardLine ? String(cardLine).trim().slice(0, 4) : extractCardTail(lines);
-  result.bank = '中国工商银行';
+  result.bank = '工商银行';
   result.txns = parsePdfTxns(lines);
   result.reason = result.amount == null ? '工行账单未识别到应还款额' : '';
   result.ok = result.amount != null;
@@ -1197,7 +1197,7 @@ function parseBillPdf(buf, opts) {
     return result;
   }
   // 工行：发件人 + 版式双命中（文件导入用模板 sampleFrom 构造虚拟发件人）
-  const icbcTpl = BILL_TEMPLATES.find((t) => t.bank === '中国工商银行');
+  const icbcTpl = BILL_TEMPLATES.find((t) => t.bank === '工商银行');
   if (icbcTpl && icbcTpl.from.test(String(mail.from || '')) && icbcTpl.format(joined)) {
     icbcTpl.parse({ all: lines, result, defaultYear });
     return result;

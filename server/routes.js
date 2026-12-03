@@ -186,7 +186,7 @@ const CHANNELS = ['微信支付', '支付宝支付', '云闪付线上', '云闪�
 const CATEGORIES = ['餐饮', '购物', '交通', '加油', '超市', '旅行', '娱乐', '医疗', '教育', '其他'];
 // 消费记录页「导入账单文件」的可选银行。与 mailbill.js 的银行模板注册表同名，
 // 未注册模板的银行走通用解析，但仍由这里约束可选范围，避免前端传任意值。
-const BILL_IMPORT_BANKS = ['中国银行', '招商银行', '广发银行', '浦发银行', '中信银行', '交通银行', '农业银行', '中国工商银行', '中国建设银行', '兴业银行', '光大银行', '平安银行', '民生银行'];
+const BILL_IMPORT_BANKS = ['中国银行', '招商银行', '广发银行', '浦发银行', '中信银行', '交通银行', '农业银行', '工商银行', '建设银行', '兴业银行', '光大银行', '平安银行', '民生银行'];
 
 // ---- 「我的持卡」批量导入 CSV ----
 // 与卡种 CSV 的区别：卡种 CSV 描述「市面上有什么卡」，本表描述「我持有哪张卡」。
@@ -1550,7 +1550,7 @@ async function handle(method, pathname, url, body, req) {
     let matched = mailimport.matchMyCard(getMyCards(), parsed);
     // 用户显式选的银行优先；同名不同银行绝不跨行挂卡。
     // 没匹配到也允许入库：保留银行+尾号，等用户补卡后自动关联，不再强制先建卡。
-    // 银行别名只在身份匹配时归一化（「中国工商银行」= 「工商银行」），不改落库标签
+    // 银行别名用于兼容历史存档里的全称（「中国工商银行」= 「工商银行」），落库标签同样归一
     if (matched && mailimport.normBank(matched.card.bank) !== mailimport.normBank(bank)) matched = null;
 
     const dryRun = b.dryRun === true;

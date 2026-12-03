@@ -236,8 +236,8 @@ function cardTailOf(m) {
   return String(raw || '').replace(/\D/g, '').slice(-4);
 }
 
-/* 银行名别名：解析器按发件人推断出「中国工商银行」，卡种库里存的是「工商银行」，
- * 严格相等永远匹配不上。只在身份匹配时归一化，落库的 bank 标签保留原值。 */
+/* 银行名别名：解析器现在直接输出短名，历史存档/旧数据里仍可能有「中国工商银行」等全称，
+ * 严格相等会匹配不上。身份匹配与落库标签都经过这里归一，保证全链路一致。 */
 const BANK_ALIASES = { '中国工商银行': '工商银行', '中国建设银行': '建设银行', '中国农业银行': '农业银行' };
 function normBank(b) {
   const s = String(b || '').trim();
@@ -332,7 +332,9 @@ function applyParsed(store, parsed, matched, opts) {
   const sourceLabel = source === 'file' ? '文件导入：' : '邮件导入：';
   // 消费明细的闭环标签：银行 + 脱敏卡号 + 来源邮件 UID。
   // 卡号只留后 4 位（不存完整卡号），既能对账又不增加泄露面。
-  const bankTag = String(parsed.bank || bankOf(matchedCard) || '').trim();
+  // 落库标签也归一：历史存档 replay 时 parsed.bank 仍是旧全称，
+  // 不归一会让消费记录带「中国工商银行」，与持卡/筛选的短名对不上。
+  const bankTag = normBank(String(parsed.bank || bankOf(matchedCard) || '').trim());
   const cardTail = String(parsed.cardTail || cardTailOf(matchedCard) || '').slice(-4);
   const mailUid = String(o.mailUid || '');
 

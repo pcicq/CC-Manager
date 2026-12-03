@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.15 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.15
+docker build -t cc-manager:1.4.16 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.16
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -469,11 +469,11 @@ DATA_DIR=./data node server/index.js
 | `tools/qa-wecom-e2e.js` | 企业微信通道端到端：mask 回显、test 推送结构、前端 collect 一致性、卡片 DOM 归属 | 35 |
 | `tools/imap-test.js` | IMAP 客户端：TLS 连接、登录、选箱、UID 搜索/拉取、**literal 字节精确性（中文正文不截断）**、MIME 解码（QP/base64/GBK/multipart）、**主题过滤与不支持/静默 0 封的回退**、**sinceDays=0 不带 SINCE 条件** | 38 |
 | `tools/mailbill-test.js` | 账单邮件解析：金额/日期归一、HTML 表格与纯文本、**汇总行不误判为明细**、负数转正与退款标记、储蓄卡尾号排除、**广发/招行专用版式、模板注册表与按行清洗** | 97 |
-| `tools/mailimport-test.js` | 账单同步链路：解析→匹配持卡→写库、**幂等（重复拉取不重复写）**、账单同月唯一、dryRun 预演不落盘 | 41 |
+| `tools/mailimport-test.js` | 账单同步链路：解析→匹配持卡→写库、**幂等（重复拉取不重复写）**、账单同月唯一、dryRun 预演不落盘、**历史全称银行落库归一** | 67 |
 | `tools/mailconfig-test.js` | 前端邮箱配置：保存生效、**授权码只回掩码**、掩码串视为不修改、环境变量预置时锁定、**主题关键词配置与清空**、**sinceDays=0 配置与越界钳制** | 48 |
 | `tools/consumptions-test.js` | 全局消费记录：`cleanMailTxn()` 去噪与渠道/分类推断、`/api/consumptions` 跨卡汇总与筛选、日期倒序、排除笔数型、**明细逐条落库与银行/卡尾/邮件 UID 闭环字段** | 21 |
 | `tools/billimport-test.js` | 账单文件导入：参数校验与大小上限、TXT/EML/PDF 三种格式、**模板命中与银行覆盖**、dryRun 不写库、重复导入幂等、`source=file` 筛选、无匹配卡拦截 | 41 |
-| `tools/pdfbill-test.js` | PDF 附件账单：文本提取、金额/还款日/卡尾解析、MIME 附件还原、端到端入库、中信年度多期（含 2021 千分位金额与 2017/2021 旧卡归一） | 54 |
+| `tools/pdfbill-test.js` | PDF 附件账单：文本提取、金额/还款日/卡尾解析、MIME 附件还原、端到端入库、中信年度多期（含 2021 千分位金额与 2017/2021 旧卡归一）、银行名不带「中国」 | 57 |
 | `tools/ui-test.js` | 前端逻辑：页面渲染、抽屉、记一笔、补录、权益超限拦截、编辑持卡、卡种库、主题切换、**合并账单组交互（含成员移出）**、账单文件多选 | 82 |
 
 ```bash

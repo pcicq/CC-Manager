@@ -341,6 +341,22 @@ function makeMyCard(id, bank, name) {
     check('「中国工商银行」匹配「工商银行」持卡',
       (mailimport.matchMyCard([icbcCard], { bank: '中国工商银行', cardTail: '2440' }) || {}).card.id === 'icbc');
     check('别名不跨银行误配', mailimport.matchMyCard([icbcCard], { bank: '建设银行', cardTail: '2440' }) === null);
+    // 历史存档 replay 时 parsed.bank 仍是旧全称，落库也必须归一
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mailimport-alias-'));
+    try {
+      const store = new Store(dir);
+      mailimport.applyParsed(store, {
+        bank: '中国工商银行', cardTail: '2440', month: '2026-11',
+        amount: 100, dueDate: '2026-12-01',
+        txns: [{ date: '2026-11-01', amount: 100, desc: '测试商户' }],
+      }, null, { source: 'file' });
+      const bills = store.readArray('bills');
+      const cons = store.readArray('consumptions');
+      check('历史全称账单落库归一为 工商银行', bills[0] && bills[0].bank === '工商银行', bills[0] && bills[0].bank);
+      check('历史全称流水落库归一为 工商银行', cons[0] && cons[0].bank === '工商银行', cons[0] && cons[0].bank);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   console.log('');

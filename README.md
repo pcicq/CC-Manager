@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.13 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.13
+docker build -t cc-manager:1.4.14 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.14
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -371,7 +371,9 @@ IMAP_ENABLED=1
 按页面字体资源把 F1~Fn 绑到各自的 ToUnicode CMap 再解码 —— 通用做法把所有 CMap 合成一张表，
 相同 CID 在不同字体子集里互相覆盖（2023-01-31 被解成 `4245/23/53`）。
 导入时按期拆成多条账单，交易明细归入各自月份；「银联入账/…」等还款入账不进流水，
-负数商户交易作为退款冲减消费。
+负数商户交易作为退款冲减消费。2021 版金额带千分位逗号（如 `4,579.60`），金额正则已兼容；
+同一账户的旧卡 8953 与新卡 9120 会同时出现在账单里，解析时统一归一到新卡 9120，
+避免一个账户被拆成两张卡。
 
 > 各家银行的发件人、版式特征、解析入口、清洗规则集中在 `server/mailbill.js` 的 `BILL_TEMPLATES` 注册表。
 > 解析分派与消费明细清洗都按模板走，避免通用规则在不同银行间串台；**新增银行只需在注册表加一条模板**，
@@ -471,7 +473,7 @@ DATA_DIR=./data node server/index.js
 | `tools/mailconfig-test.js` | 前端邮箱配置：保存生效、**授权码只回掩码**、掩码串视为不修改、环境变量预置时锁定、**主题关键词配置与清空**、**sinceDays=0 配置与越界钳制** | 48 |
 | `tools/consumptions-test.js` | 全局消费记录：`cleanMailTxn()` 去噪与渠道/分类推断、`/api/consumptions` 跨卡汇总与筛选、日期倒序、排除笔数型、**明细逐条落库与银行/卡尾/邮件 UID 闭环字段** | 21 |
 | `tools/billimport-test.js` | 账单文件导入：参数校验与大小上限、TXT/EML/PDF 三种格式、**模板命中与银行覆盖**、dryRun 不写库、重复导入幂等、`source=file` 筛选、无匹配卡拦截 | 41 |
-| `tools/pdfbill-test.js` | PDF 附件账单：文本提取、金额/还款日/卡尾解析、MIME 附件还原、端到端入库、中信年度多期 | 26 |
+| `tools/pdfbill-test.js` | PDF 附件账单：文本提取、金额/还款日/卡尾解析、MIME 附件还原、端到端入库、中信年度多期（含 2021 千分位金额与旧卡归一） | 41 |
 | `tools/ui-test.js` | 前端逻辑：页面渲染、抽屉、记一笔、补录、权益超限拦截、编辑持卡、卡种库、主题切换、**合并账单组交互（含成员移出）**、账单文件多选 | 82 |
 
 ```bash

@@ -1053,6 +1053,14 @@ function citicDate(s) {
   return '';
 }
 
+/* 中信旧卡换新卡：2021 年度账单同一账户会同时出现旧卡 8953 与新卡 9120，
+ * 不归一会把一个账户的账单拆成两张卡。历史账单统一按新卡归集。 */
+const CITIC_TAIL_ALIAS = { 8953: '9120' };
+function normalizeCiticTail(t) {
+  const s = String(t || '').replace(/\D/g, '').slice(-4);
+  return CITIC_TAIL_ALIAS[s] || s;
+}
+
 /* 中信交易明细是纵向块：交易日 / 记账日 / 卡尾 / 描述(可跨行) / 币种 / 金额 / 币种 / 金额。
  * 只认「日期 + 日期 + 4 位卡尾」这个起点，避免把账单头部的金额或说明文字当交易。
  * 负数按退款标记（含「还款」的由 applyParsed 二次识别后排除）。 */
@@ -1070,9 +1078,10 @@ function parseCiticTxns(seg) {
       j++;
     }
     if (j >= seg.length || j - i >= 20 || !CUR.test(String(seg[j]).trim())) continue;
-    const am = /^(-?\d+\.\d{2})$/.exec(String(seg[j + 1] || '').trim());
+    // 2021 版大额金额带千分位逗号（4,579.60），不去逗号会整行漏掉
+    const am = /^(-?[\d,]+\.\d{2})$/.exec(String(seg[j + 1] || '').trim());
     if (!am) continue;
-    const amount = Number(am[1]);
+    const amount = Number(am[1].replace(/,/g, ''));
     const note = desc.join('').trim();
     const key = d + '|' + Math.abs(amount) + '|' + note;
     if (seen.has(key)) continue;
@@ -1113,10 +1122,11 @@ function parseCiticPdf(lines, result) {
 
     // 头部前两个严格金额依次为「本期应还款总额」「本期最低还款额」；
     // 两种版式标签与值的间距不同，但顺序一致，按值取比按标签跨行找更稳。
+    // 2021 版会写 4,579.60，金额正则必须容忍千分位逗号。
     const money = [];
     for (const l of head) {
-      const m = /^(-?\d+\.\d{2})$/.exec(String(l).trim());
-      if (m) money.push(Number(m[1]));
+      const m = /^(-?[\d,]+\.\d{2})$/.exec(String(l).trim());
+      if (m) money.push(Number(m[1].replace(/,/g, '')));
     }
 
     // 卡号行形如 6229-19**-****-9120 / 6229-19-****-**9120：含掩码且以 4 位结尾。
@@ -1132,7 +1142,7 @@ function parseCiticPdf(lines, result) {
       amount: money.length ? money[0] : null,
       minimumPayment: money.length > 1 ? money[1] : null,
       month: monthOf(dates[0] || ''),
-      cardTail,
+      cardTail: normalizeCiticTail(cardTail),
       txns: parseCiticTxns(seg),
     });
   }

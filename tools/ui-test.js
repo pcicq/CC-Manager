@@ -559,6 +559,20 @@ async function main() {
     const txt = $('#consumption-stats').textContent;
     check('实际消费标注计算公式', txt.includes('= 消费合计 − 退款合计'), txt);
   }
+
+  // ---- 17.6 账单文件导入：一次可选多份（年度多期 PDF 场景）----
+  const importBtn = $('#btn-cons-import');
+  if (importBtn) {
+    importBtn.click();
+    await sleep(250);
+    const fileInput = $('#bill-import-file');
+    check('导入弹窗开启文件多选', !!fileInput && fileInput.hasAttribute('multiple'));
+    check('批量导入明确提示按同一银行解析',
+      !!$('#modal') && $('#modal').textContent.includes('批量导入时所有文件按同一个所选银行解析'));
+    $$('[data-close]').forEach((b) => b.click());
+    await sleep(150);
+  }
+
   $('.nav-item[data-page="mycards"]').click();
   await sleep(200);
 

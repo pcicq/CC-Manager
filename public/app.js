@@ -1646,37 +1646,64 @@ async function openBillFileImportModal() {
   const bankOpts = banks.map((b) => '<option value="' + esc(b) + '">' + esc(b) + '</option>').join('');
   openModal('导入账单文件',
     '<div style="font-size:12px;color:var(--text-2);margin-bottom:12px;line-height:1.7">' +
-    '选择银行后上传账单文件，解析出的每笔明细会成为一条消费记录，并打上银行标签与脱敏卡号。' +
-    '<b>重复导入不会重复入库</b>（按日期+金额+摘要+卡尾判重）。支持 PDF / EML / HTML / TXT，单个文件不超过 12MB。</div>' +
+    '选择银行后上传账单文件（可按住 Ctrl / ⌘ 多选），解析出的每笔明细会成为一条消费记录，并打上银行标签与脱敏卡号。' +
+    '<b>重复导入不会重复入库</b>（按日期+金额+摘要+卡尾判重）。支持 PDF / EML / HTML / TXT，单个文件不超过 12MB。' +
+    '<br><span style="color:#e67e22">批量导入时所有文件按同一个所选银行解析；不同银行请分批导入。</span></div>' +
     '<div class="field" style="margin-bottom:10px"><label>银行</label>' +
     '<select id="bill-import-bank" class="filter-select" style="width:100%">' + bankOpts + '</select></div>' +
-    '<div class="field" style="margin-bottom:10px"><label>账单文件</label>' +
-    '<input id="bill-import-file" type="file" accept=".pdf,.eml,.html,.htm,.txt" style="width:100%"></div>' +
+    '<div class="field" style="margin-bottom:10px"><label>账单文件（可多选）</label>' +
+    '<input id="bill-import-file" type="file" multiple accept=".pdf,.eml,.html,.htm,.txt" style="width:100%"></div>' +
     '<div id="bill-import-result" style="font-size:12px;color:var(--text-2);min-height:20px;line-height:1.8"></div>',
     '<button class="btn" data-close>关闭</button>' +
     '<button class="btn" id="btn-bill-preview">预演（不写库）</button>' +
     '<button class="btn primary" id="btn-bill-submit">导入</button>');
 
   const resultBox = $('#bill-import-result');
-  // 项目零 npm 依赖：用浏览器 FileReader 读成 data URL，取 base64 部分传给后端
-  const readFile = async () => {
+  // 项目零 npm 依赖：用浏览器 FileReader 读成 data URL，取 base64 部分传给后端。
+  // 多选时逐个读成独立 payload，后端仍按单文件接口调用，避免一次请求塞多个 base64 顶爆 20MB 上限。
+  const readFiles = async () => {
     const input = $('#bill-import-file');
-    const file = input && input.files && input.files[0];
-    if (!file) throw new Error('请先选择账单文件');
-    if (file.size > 12 * 1024 * 1024) throw new Error('文件过大（上限 12MB）');
-    const dataUrl = await new Promise((resolve, reject) => {
-      const fr = new FileReader();
-      fr.onload = () => resolve(String(fr.result || ''));
-      fr.onerror = () => reject(new Error('文件读取失败'));
-      fr.readAsDataURL(file);
-    });
-    const comma = dataUrl.indexOf(',');
-    if (comma < 0) throw new Error('文件读取结果异常');
-    return {
-      bank: $('#bill-import-bank').value,
-      fileName: file.name,
-      base64: dataUrl.slice(comma + 1),
-    };
+    const files = Array.from((input && input.files) || []);
+    if (!files.length) throw new Error('请先选择账单文件');
+    const bank = $('#bill-import-bank').value;
+    const out = [];
+    for (const file of files) {
+      if (file.size > 12 * 1024 * 1024) throw new Error('文件「' + file.name + '」过大（上限 12MB）');
+      const dataUrl = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || ''));
+        fr.onerror = () => reject(new Error('文件读取失败：' + file.name));
+        fr.readAsDataURL(file);
+      });
+      const comma = dataUrl.indexOf(',');
+      if (comma < 0) throw new Error('文件读取结果异常：' + file.name);
+      out.push({ bank, fileName: file.name, base64: dataUrl.slice(comma + 1) });
+    }
+    return out;
+  };
+
+  // 单文件结果与批量结果共用同一套详情渲染，避免批量后丢失匹配持卡/期数等关键信息
+  const renderOne = (r, fileName) => {
+    const p = r.parsed || {};
+    const consAction = (r.actions || []).find((a) => a.type === 'consumptions');
+    const billCount = (r.actions || []).filter((a) => a.type === 'bill' && a.status === 'created').length;
+    return '<div style="padding:7px 0;border-bottom:1px solid var(--border)">' +
+      '<b>' + esc(fileName) + '</b>' + (billCount ? '　账单 ' + fmtInt(billCount) + ' 期' : '') + '<br>' +
+      '银行：' + esc(r.bank) + '　账单月份：' + esc(p.month || '—') + '<br>' +
+      '账单金额：' + fmtMoney(p.amount || 0) + '　到期还款日：' + esc(p.dueDate || '—') + '<br>' +
+      (p.periodCount
+        ? '年度多期：' + fmtInt(p.periodCount) + ' 期，明细 ' + fmtInt(p.periodTxnCount || 0) + ' 条<br>'
+        : '') +
+      '匹配持卡：' + (r.matched
+        ? esc(r.matched.name) + '（' + esc(r.matched.reason) + '）'
+        : '<span style="color:#e67e22">待关联</span>（添加对应银行+尾号的持卡后自动回填）') + '<br>' +
+      '识别明细 ' + fmtInt(p.periodTxnCount || p.txnCount || 0) + ' 条，' +
+      (consAction
+        ? (consAction.status === 'created'
+          ? '新增消费记录 ' + fmtInt(consAction.added) + ' 条，跳过重复 ' + fmtInt(consAction.skipped) + ' 条'
+          : '无新增（全部重复）')
+        : '无明细') +
+      '</div>';
   };
 
   const run = async (dryRun) => {
@@ -1685,28 +1712,33 @@ async function openBillFileImportModal() {
     btn.disabled = true;
     resultBox.innerHTML = '<span style="color:var(--text-2)">正在解析账单…</span>';
     try {
-      const payload = await readFile();
-      const r = await api('/api/bills/import', {
-        method: 'POST', body: Object.assign({ dryRun: !!dryRun }, payload),
-      });
-      const p = r.parsed || {};
-      const consAction = (r.actions || []).find((a) => a.type === 'consumptions');
+      const payloads = await readFiles();
+      const blocks = [];
+      let ok = 0, fail = 0;
+      for (let i = 0; i < payloads.length; i++) {
+        const payload = payloads[i];
+        resultBox.innerHTML = '<span style="color:var(--text-2)">正在处理 ' + fmtInt(i + 1) + ' / ' +
+          fmtInt(payloads.length) + '：' + esc(payload.fileName) + '</span>';
+        try {
+          // 单个文件失败不中断队列：其余文件照常导入，最后统一汇总成败
+          const r = await api('/api/bills/import', {
+            method: 'POST', body: Object.assign({ dryRun: !!dryRun }, payload),
+          });
+          ok++;
+          blocks.push(renderOne(r, payload.fileName));
+        } catch (e) {
+          fail++;
+          blocks.push('<div style="padding:7px 0;color:#c0392b;border-bottom:1px solid var(--border)">' +
+            '<b>' + esc(payload.fileName) + '</b>　失败：' + esc(e.message || e) + '</div>');
+        }
+      }
       resultBox.innerHTML =
-        '<b>' + (dryRun ? '预演完成（未写库）' : '导入完成') + '</b><br>' +
-        '银行：' + esc(r.bank) + '　账单月份：' + esc(p.month || '—') + '<br>' +
-        '账单金额：' + fmtMoney(p.amount || 0) + '　到期还款日：' + esc(p.dueDate || '—') + '<br>' +
-        '匹配持卡：' + (r.matched
-          ? esc(r.matched.name) + '（' + esc(r.matched.reason) + '）'
-          : '<span style="color:#e67e22">待关联</span>（添加对应银行+尾号的持卡后自动回填）') + '<br>' +
-        '识别明细 ' + fmtInt(p.txnCount || 0) + ' 条，' +
-        (consAction
-          ? (consAction.status === 'created'
-            ? '新增消费记录 ' + fmtInt(consAction.added) + ' 条，跳过重复 ' + fmtInt(consAction.skipped) + ' 条'
-            : '无新增（全部重复）')
-          : '无明细') +
-        '<br><span style="color:var(--text-3)">来源文件：' + esc(r.fileName || '') + '</span>';
-      if (!dryRun) {
-        toast('账单文件已导入');
+        '<b>' + (dryRun ? '预演完成（未写库）' : '导入完成') + '</b>：成功 ' + fmtInt(ok) + ' 个，失败 ' + fmtInt(fail) + ' 个' +
+        (payloads.length > 1
+          ? '<br><span style="color:var(--text-3)">所选文件均按「' + esc($('#bill-import-bank').value) + '」解析</span>'
+          : '') + blocks.join('');
+      if (!dryRun && ok > 0) {
+        toast('已导入 ' + ok + ' 个账单文件');
         await loadConsumptions();
         await loadAll();
       }

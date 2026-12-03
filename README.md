@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.12 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.12
+docker build -t cc-manager:1.4.13 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.13
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -408,6 +408,8 @@ IMAP_ENABLED=1
 
 - **邮箱账单同步**：原「我的持卡」页按钮迁入，配置与预演逻辑不变（见上一节）。
 - **导入账单文件**：先选银行，再上传 `.pdf / .eml / .html / .htm / .txt`（≤12MB，base64 传输需为 20MB 请求体上限留余量）。
+  可按住 Ctrl / ⌘ 一次选多份（如中信年度账单 2023 + 2024），前端逐份调用单文件接口、单份失败不影响其余，最后统一汇总成败；
+  批量时所有文件按同一个所选银行解析，不同银行请分批导入。
   文件按所选银行走对应模板解析（用户选的银行优先于自动推断），每笔明细独立成一条消费记录；
   上传前可点「预演（不写库）」确认匹配持卡、账单金额与明细条数。重复导入按
   「日期 + 金额 + 完整摘要 + 卡尾号」判重，不会重复入库。若「我的持卡」里没有同银行的卡，
@@ -470,7 +472,7 @@ DATA_DIR=./data node server/index.js
 | `tools/consumptions-test.js` | 全局消费记录：`cleanMailTxn()` 去噪与渠道/分类推断、`/api/consumptions` 跨卡汇总与筛选、日期倒序、排除笔数型、**明细逐条落库与银行/卡尾/邮件 UID 闭环字段** | 21 |
 | `tools/billimport-test.js` | 账单文件导入：参数校验与大小上限、TXT/EML/PDF 三种格式、**模板命中与银行覆盖**、dryRun 不写库、重复导入幂等、`source=file` 筛选、无匹配卡拦截 | 41 |
 | `tools/pdfbill-test.js` | PDF 附件账单：文本提取、金额/还款日/卡尾解析、MIME 附件还原、端到端入库、中信年度多期 | 26 |
-| `tools/ui-test.js` | 前端逻辑：页面渲染、抽屉、记一笔、补录、权益超限拦截、编辑持卡、卡种库、主题切换、**合并账单组交互（含成员移出）** | 75 |
+| `tools/ui-test.js` | 前端逻辑：页面渲染、抽屉、记一笔、补录、权益超限拦截、编辑持卡、卡种库、主题切换、**合并账单组交互（含成员移出）**、账单文件多选 | 82 |
 
 ```bash
 node tools/dates-test.js             # 纯逻辑，直接跑

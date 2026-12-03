@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t cc-manager:1.4.6 .
-docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.6
+docker build -t cc-manager:1.4.9 .
+docker run -d --name cc-manager -p 3000:3000 -v cc-manager-data:/app/data --restart unless-stopped cc-manager:1.4.9
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -278,7 +278,7 @@ TRUST_PROXY=1
    - **最近天数**：默认 30；填 **0 = 不限天数（扫全部邮件）**。要用 0 抓历史账单，需先在 QQ 邮箱
      「设置 → 账号与安全 → POP3/IMAP/SMTP/Exchange/CardDAV 服务」的**收取选项**里把「收取」从「最近 30 天」改成「**全部**」，
      否则 IMAP 只会暴露近 30 天的邮件（网页端搜到的历史账单在协议层看不到）
-   - **主题包含关键词**：默认 `电子账单`，只抓主题含此词的邮件；显式留空 = 不过滤（一般不用改）
+   - **主题包含关键词**：默认 `电子账单`，只抓主题含此词的邮件（工行主题「中国工商银行信用卡电子账单」也含此词）；显式留空 = 不过滤（一般不用改）
    - 勾选「每 30 分钟自动拉取账单邮件」（不勾选则只能手动触发）
 3. 点「保存配置」，然后先点「**预演（不写库）**」验证解析结果，确认无误再「立即同步」
 

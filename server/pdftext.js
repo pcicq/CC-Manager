@@ -86,16 +86,42 @@ function decodeHexString(hex, cmap) {
   return out;
 }
 
-/* (literal) 字符串：部分字体把 CID 以高字节为 0 的双字节写进字面串，
- * 需按 CMap 解；其余按原样返回（英文标签如 "Payment Due Date"）。 */
+/* PDF 字面串转义还原：\r/\n/\t 等是两字节表示一个控制字符，\ddd 是八进制字节。
+ * 工行账单在「中国工商银行」里用了 \r，不先还原会让后续 CID 按双字节配对时整体错位。 */
+function unescapePdfLiteral(str) {
+  const s = String(str || '');
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== '\\' || i + 1 >= s.length) { out.push(s.charCodeAt(i) & 0xff); continue; }
+    const c = s[++i];
+    if (c === 'n') out.push(0x0a);
+    else if (c === 'r') out.push(0x0d);
+    else if (c === 't') out.push(0x09);
+    else if (c === 'b') out.push(0x08);
+    else if (c === 'f') out.push(0x0c);
+    else if (/[0-7]/.test(c)) {
+      let oct = c;
+      while (oct.length < 3 && /[0-7]/.test(s[i + 1] || '')) oct += s[++i];
+      out.push(parseInt(oct, 8) & 0xff);
+    } else out.push(c.charCodeAt(0) & 0xff); // \( \) \\ 等：取转义后的字符本身
+  }
+  return Buffer.from(out);
+}
+
+/* (literal) 字符串：工行等银行的 Type42 字体把 CID 直接写进字面串（双字节，
+ * 高字节不一定是 0），必须按 CMap 解；纯 ASCII 标签仍按原样返回。 */
 function decodeLiteralString(str, cmap) {
-  const bytes = Buffer.from(String(str || ''), 'latin1');
+  const bytes = unescapePdfLiteral(str);
   if (bytes.length >= 2 && bytes.length % 2 === 0) {
-    let utf16 = true;
+    let mapped = 0, utf16 = true;
     for (let i = 0; i < bytes.length; i += 2) {
-      if (bytes[i] !== 0) { utf16 = false; break; }
+      const code = bytes[i] * 256 + bytes[i + 1];
+      if (cmap.has(code)) mapped++;
+      if (bytes[i] !== 0) utf16 = false;
     }
-    if (utf16) {
+    // 命中 CMap 或旧的「高字节全 0」版式才按 CID 解；
+    // 否则可能是普通英文字符串，原样返回避免把 ASCII 拆成乱码。
+    if (mapped > 0 || utf16) {
       let out = '';
       for (let i = 0; i < bytes.length; i += 2) {
         const code = bytes[i] * 256 + bytes[i + 1];
@@ -115,9 +141,10 @@ function extractLines(buf) {
   if (!streams.length) return [];
   const cmap = parseCMap(streams);
   const lines = [];
-  const ops = /<([0-9a-fA-F]+)>\s*Tj|\(([^)]*)\)\s*Tj|\[([\s\S]*?)\]\s*TJ/g;
+  // )Tj 紧贴写法在工行账单里出现，门卫不能要求 Tj 前必须有空格
+  const ops = /<([0-9a-fA-F]+)>\s*Tj|\(((?:[^)\\]|\\.)*)\)\s*Tj|\[([\s\S]*?)\]\s*TJ/g;
   for (const t of streams) {
-    if (!/ Tj|\bTJ\b/.test(t)) continue;
+    if (!/Tj|TJ/.test(t)) continue;
     ops.lastIndex = 0;
     let m;
     while ((m = ops.exec(t))) {
@@ -125,7 +152,7 @@ function extractLines(buf) {
       if (m[1]) line = decodeHexString(m[1], cmap);
       else if (m[2] !== undefined) line = decodeLiteralString(m[2], cmap);
       else if (m[3]) {
-        const parts = m[3].match(/<([0-9a-fA-F]+)>|\(([^)]*)\)/g) || [];
+        const parts = m[3].match(/<([0-9a-fA-F]+)>|\(((?:[^)\\]|\\.)*)\)/g) || [];
         line = parts.map((x) => x[0] === '<'
           ? decodeHexString(x.slice(1, -1), cmap)
           : decodeLiteralString(x.slice(1, -1), cmap)).join('');

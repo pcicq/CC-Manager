@@ -151,7 +151,7 @@ function loadConfig(dataDir) {
   const unreadOnly = saved.unreadOnly === true || saved.unreadOnly === '1';
   // 账单邮件常被用户归到自定义文件夹（如 QQ 邮箱「信用卡」），默认 INBOX，可配置
   const mailbox = String(saved.mailbox || process.env.IMAP_MAILBOX || 'INBOX').trim() || 'INBOX';
-  // 主题过滤条件：唯一条件就是主题包含「电子账单」（用户明确要求）。
+  // 主题过滤条件：唯一条件就是主题包含「电子账单」（工行主题也含此词）。
   // 服务端 SEARCH SUBJECT 先筛 + 客户端按解码后主题复核；用户显式清空可关闭过滤。
   // 注意：「电子合并账单」这类变体不含连续「电子账单」四字，会被过滤掉——这是收敛后的预期行为。
   const subjectKeywordRaw = saved.subjectKeyword !== undefined
@@ -189,8 +189,8 @@ async function listMailboxes(dataDir) {
  * 判定宽松些：宁可多进来让解析器拒绝，也别漏掉账单（漏 = 用户数据缺失）。
  * 误判的代价只是「解析失败」并留下记录，不会写错数据；漏判的代价是账单丢失。
  */
-// 唯一账单特征：主题含「电子账单」。其余同义词（账单/对账单/还款/营销标题）不再算账单，
-// 否则「招商银行信用卡-自动还款扣款通知」「营销邮件」会因泛化关键词混进来。
+// 唯一账单特征：主题含「电子账单」。工行主题「中国工商银行信用卡电子账单」也含此词，
+// 无需放宽；「招商银行信用卡-自动还款扣款通知」「账单分期营销」仍不算账单。
 const BILL_SUBJECT_HINT = /电子账单/;
 
 /* ---------- 状态存储 ---------- */
@@ -236,8 +236,16 @@ function cardTailOf(m) {
   return String(raw || '').replace(/\D/g, '').slice(-4);
 }
 
+/* 银行名别名：解析器按发件人推断出「中国工商银行」，卡种库里存的是「工商银行」，
+ * 严格相等永远匹配不上。只在身份匹配时归一化，落库的 bank 标签保留原值。 */
+const BANK_ALIASES = { '中国工商银行': '工商银行', '中国建设银行': '建设银行', '中国农业银行': '农业银行' };
+function normBank(b) {
+  const s = String(b || '').trim();
+  return BANK_ALIASES[s] || s;
+}
+
 function bankOf(m) {
-  return String((m && m.bank) || '').trim();
+  return normBank(m && m.bank);
 }
 
 function identityKey(bank, tail) {
@@ -247,7 +255,7 @@ function identityKey(bank, tail) {
 /* 按「银行 + 后四位」找持卡。返回卡对象或 null。
  * 只有身份两项齐全时才查；缺一项就别猜，宁可留空等后续补。 */
 function findCardByBankTail(myCards, bank, tail) {
-  const b = String(bank || '').trim();
+  const b = normBank(bank);
   const t = String(tail || '').replace(/\D/g, '').slice(-4);
   if (!b || t.length !== 4 || !Array.isArray(myCards)) return null;
   const key = identityKey(b, t);
@@ -263,7 +271,7 @@ function findCardByBankTail(myCards, bank, tail) {
 function matchMyCard(myCards, parsed) {
   if (!Array.isArray(myCards) || !myCards.length) return null;
 
-  const bank = String(parsed.bank || '').trim();
+  const bank = normBank(parsed.bank);
   const tail = String(parsed.cardTail || '').replace(/\D/g, '').slice(-4);
   const subject = String(parsed.subject || '');
 
@@ -414,7 +422,7 @@ function relinkRecords(store) {
   let consChanged = 0;
   const cons = store.readArray('consumptions');
   for (const r of cons) {
-    const b = String(r.bank || '').trim(), t = String(r.cardTail || '').slice(-4);
+    const b = normBank(r.bank), t = String(r.cardTail || '').slice(-4);
     if (!b || t.length !== 4) continue;
     const id = byIdentity.get(identityKey(b, t)) || '';
     if (r.myCardId !== id) { r.myCardId = id; consChanged++; }
@@ -424,7 +432,7 @@ function relinkRecords(store) {
   let billsChanged = 0;
   const bills = store.readArray('bills');
   for (const b of bills) {
-    const bank = String(b.bank || '').trim(), tail = String(b.cardTail || '').slice(-4);
+    const bank = normBank(b.bank), tail = String(b.cardTail || '').slice(-4);
     if (!bank || tail.length !== 4) continue;
     const id = byIdentity.get(identityKey(bank, tail)) || '';
     if (b.myCardId !== id) { b.myCardId = id; billsChanged++; }
@@ -687,7 +695,7 @@ async function runScheduledSync(store) {
 
 module.exports = {
   loadConfig, syncBills, listMailboxes, getProgress, loadArchive, replayArchive, runScheduledSync,
-  matchMyCard, findCardByBankTail, relinkRecords, applyParsed,
+  matchMyCard, findCardByBankTail, relinkRecords, applyParsed, normBank,
   loadState, saveState, statePath, BILL_SUBJECT_HINT,
   loadSavedConfig, saveSavedConfig, configPath,
 };

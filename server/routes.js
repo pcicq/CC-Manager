@@ -1550,7 +1550,8 @@ async function handle(method, pathname, url, body, req) {
     let matched = mailimport.matchMyCard(getMyCards(), parsed);
     // 用户显式选的银行优先；同名不同银行绝不跨行挂卡。
     // 没匹配到也允许入库：保留银行+尾号，等用户补卡后自动关联，不再强制先建卡。
-    if (matched && String(matched.card.bank || '').trim() !== bank) matched = null;
+    // 银行别名只在身份匹配时归一化（「中国工商银行」= 「工商银行」），不改落库标签
+    if (matched && mailimport.normBank(matched.card.bank) !== mailimport.normBank(bank)) matched = null;
 
     const dryRun = b.dryRun === true;
     const actions = mailimport.applyParsed(store, parsed, matched, {

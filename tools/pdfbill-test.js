@@ -18,6 +18,7 @@ const { startServer } = require('./imap-test-server');
 const { Store } = require('../server/db');
 
 const SAMPLE = path.join(os.homedir(), 'Downloads', '中国银行信用卡电子合并账单2026年11月账单.PDF');
+const SAMPLE_ICBC = path.join(os.homedir(), 'Downloads', '2026年8月信用卡账单_202612022340031014741161.pdf');
 const SUBJECT = '中国银行信用卡电子账单2026年11月账单';
 const FROM = 'boczhanddan@bankofchina.com';
 
@@ -37,10 +38,10 @@ function makeMyCard() {
 }
 
 /* 构造一封「正文只有请查收 + PDF 附件」的账单邮件 */
-function makePdfMail(uid, buf) {
+function makePdfMail(uid, buf, from, subject) {
   const lines = [
-    'From: ' + FROM,
-    'Subject: ' + SUBJECT,
+    'From: ' + (from || FROM),
+    'Subject: ' + (subject || SUBJECT),
     'Date: Wed, 25 Nov 2026 12:36:00 +0800',
     'Message-ID: <pdf' + uid + '@bank.com>',
     'MIME-Version: 1.0',
@@ -137,6 +138,64 @@ function makePdfMail(uid, buf) {
     } finally {
       if (srv && srv.close) await srv.close();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    console.log('');
+    console.log('=== 5. 工行 PDF：文本提取与解析 ===');
+    if (!fs.existsSync(SAMPLE_ICBC)) {
+      console.log('⚠️ 工行样本不存在，跳过：' + SAMPLE_ICBC);
+    } else {
+      const ibuf = fs.readFileSync(SAMPLE_ICBC);
+      const ilines = pdftext.extractLines(ibuf);
+      check('工行 PDF 中文可提取', ilines.some((l) => l.indexOf('账单周期') >= 0), String(ilines.length));
+      check('工行 PDF 金额行可提取', ilines.indexOf('429.28/RMB') >= 0, '');
+      const ir = mb.parseBillPdf(ibuf, { mail: { subject: '中国工商银行信用卡电子账单', from: 'bill@icbc.com.cn' } });
+      check('工行解析成功', ir.ok === true, ir.reason);
+      check('工行应还款额 429.28', ir.amount === 429.28, String(ir.amount));
+      check('工行最低还款额 42.93', ir.minimumPayment === 42.93, String(ir.minimumPayment));
+      check('工行账单月 2026-08', ir.month === '2026-08', ir.month);
+      check('工行还款日 2026-09-10', ir.dueDate === '2026-09-10', ir.dueDate);
+      check('工行卡尾 2440', ir.cardTail === '2440', ir.cardTail);
+      check('工行明细 10 笔', ir.txns.length === 10, String(ir.txns.length));
+      check('存入交易标记为退款', ir.txns.some((t) => t.refund && t.amount === 359.11),
+        JSON.stringify(ir.txns.filter((t) => t.refund)));
+
+      console.log('');
+      console.log('=== 6. 工行端到端：真实主题走完整链路 ===');
+      const idir = fs.mkdtempSync(path.join(os.tmpdir(), 'icbcbill-'));
+      const istore = new Store(idir);
+      istore.write('mycards', [{ id: 'icbc', bank: '工商银行', name: '牡丹卡', last4: '2440' }]);
+      let isrv;
+      try {
+        // 真实邮件主题由用户提供，不取 PDF 文件名
+        isrv = await startServer({ inbox: [makePdfMail(601, ibuf, 'bill@icbc.com.cn', '中国工商银行信用卡电子账单')] });
+        const envKeys = ['IMAP_USER', 'IMAP_PASS', 'IMAP_HOST', 'IMAP_PORT'];
+        const envOld = {};
+        envKeys.forEach((k) => { envOld[k] = process.env[k]; });
+        process.env.IMAP_USER = 'u@qq.com';
+        process.env.IMAP_PASS = 'code';
+        process.env.IMAP_HOST = '127.0.0.1';
+        process.env.IMAP_PORT = String(isrv.port);
+        const origFetch = imap.fetchUnseen;
+        imap.fetchUnseen = (opts) => origFetch(Object.assign({}, opts, { ca: isrv.ca, secure: isrv.secure !== false }));
+        try {
+          const out = await mailimport.syncBills(istore, {});
+          check('工行邮件同步成功', out.ok === true, out.error);
+          check('导入 1 封', out.imported === 1, JSON.stringify(out.results));
+          const bills = istore.readArray('bills');
+          check('账单金额 429.28', bills[0] && bills[0].amount === 429.28, JSON.stringify(bills[0]));
+          check('别名匹配到工商银行持卡', bills[0] && bills[0].myCardId === 'icbc', JSON.stringify(bills[0]));
+        } finally {
+          imap.fetchUnseen = origFetch;
+          envKeys.forEach((k) => {
+            if (envOld[k] === undefined) delete process.env[k];
+            else process.env[k] = envOld[k];
+          });
+        }
+      } finally {
+        if (isrv && isrv.close) await isrv.close();
+        fs.rmSync(idir, { recursive: true, force: true });
+      }
     }
   }
 

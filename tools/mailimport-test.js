@@ -333,6 +333,17 @@ function makeMyCard(id, bank, name) {
   }
 
   console.log('');
+  console.log('=== 8b. 工行：主题特征与银行别名 ===');
+  {
+    const icbcCard = Object.assign(makeMyCard('icbc', '工商银行', '牡丹卡'), { cardTail: '2440', last4: '2440' });
+    check('工行真实主题被认作账单', mailimport.BILL_SUBJECT_HINT.test('中国工商银行信用卡电子账单'));
+    check('还款通知仍不算账单', !mailimport.BILL_SUBJECT_HINT.test('招商银行信用卡-自动还款扣款通知'));
+    check('「中国工商银行」匹配「工商银行」持卡',
+      (mailimport.matchMyCard([icbcCard], { bank: '中国工商银行', cardTail: '2440' }) || {}).card.id === 'icbc');
+    check('别名不跨银行误配', mailimport.matchMyCard([icbcCard], { bank: '建设银行', cardTail: '2440' }) === null);
+  }
+
+  console.log('');
   console.log('=== 9. 同步进度（前端轮询用）===');
   {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mailimport-progress-'));

@@ -698,6 +698,18 @@ const BILL_TEMPLATES = [
     // 中行 PDF 明细可能残留页码，通用规则已覆盖，这里去掉交易地金额残留
     clean: (s) => s.replace(/\s+\d+\s*(?:\/\s*共?\s*\d+\s*页?|页(?:\s*\/\s*共?\s*\d+\s*页?)?)$/, '').trim(),
   },
+  {
+    bank: '中国工商银行',
+    from: /icbc/i,
+    // 文件导入没有发件人，用样本地址让「发件人 + 版式」双命中仍生效
+    sampleFrom: 'bill@icbc.com.cn',
+    // 工行账单正文只有一句「请查收」，要素全在 PDF：需还款明细表头 + X/RMB 金额 + 账单周期
+    format: (body) => /应还款额/.test(body) && /\/RMB/.test(body) && /账单周期|对账单生成日/.test(body),
+    // PDF 明细聚合后 desc 会残留记账日与交易金额行，去掉这两类噪声
+    clean: (s) => s.replace(/^\d{4}-\d{2}-\d{2}\s*/, '')
+      .replace(/\s+[\d,]+\.\d{2}\/RMB(?:\([^)]*\))?$/, '').trim(),
+    parse: (ctx) => parseIcbcPdf(ctx.all, ctx.result, ctx.defaultYear),
+  },
 ];
 
 /* 按发件人 + 版式特征匹配模板；未命中专用模板时返回 null，走通用解析 */
@@ -988,6 +1000,39 @@ function cleanMailTxn(t, bank) {
   };
 }
 
+/* 工行 PDF：需还款明细表头后按「金额/RMB」顺序给出应还款额、最低还款额；
+ * 明细区每个单元格独占一行，复用 parsePdfTxns 的日期分块聚合。 */
+function parseIcbcPdf(lines, result, defaultYear) {
+  const hdr = lines.findIndex((l) => /^应还款额\s*$/.test(String(l).trim()));
+  if (hdr >= 0) {
+    const end = lines.findIndex((l, i) => i > hdr && /交易汇总|人民币交易明细/.test(l));
+    const money = lines.slice(hdr + 1, end >= 0 ? end : hdr + 20)
+      .map((l) => /^\s*([\d,]+\.\d{2})\/RMB\s*$/.exec(l))
+      .filter(Boolean)
+      .map((m) => centsToYuan(toCents(m[1])));
+    result.amount = money.length ? money[0] : null;
+    result.minimumPayment = money.length > 1 ? money[1] : null;
+  }
+  const genIdx = lines.findIndex((l) => /对账单生成日/.test(l));
+  if (genIdx >= 0) {
+    result.statementDate = toDateStr(lines[genIdx], defaultYear) || '';
+    result.month = monthOf(result.statementDate);
+  }
+  const dueIdx = lines.findIndex((l) => /到期还款日/.test(l));
+  if (dueIdx >= 0) {
+    for (let i = dueIdx; i <= Math.min(lines.length - 1, dueIdx + 2); i++) {
+      const d = toDateStr(lines[i], defaultYear);
+      if (d) { result.dueDate = d; break; }
+    }
+  }
+  const cardLine = lines.find((l) => /^\d{4}\s*牡丹/.test(String(l).trim()));
+  result.cardTail = cardLine ? String(cardLine).trim().slice(0, 4) : extractCardTail(lines);
+  result.bank = '中国工商银行';
+  result.txns = parsePdfTxns(lines);
+  result.reason = result.amount == null ? '工行账单未识别到应还款额' : '';
+  result.ok = result.amount != null;
+}
+
 /* 解析 PDF 附件账单。
  * buf: PDF 字节；opts.mail: 原邮件，用于推断银行（发件人/主题）。
  * 返回结构与 parseBillMail 一致，source 标记为 'pdf'。 */
@@ -1022,6 +1067,13 @@ function parseBillPdf(buf, opts) {
     result.ok = true;
     return result;
   }
+  // 工行：发件人 + 版式双命中（文件导入用模板 sampleFrom 构造虚拟发件人）
+  const icbcTpl = BILL_TEMPLATES.find((t) => t.bank === '中国工商银行');
+  if (icbcTpl && icbcTpl.from.test(String(mail.from || '')) && icbcTpl.format(joined)) {
+    icbcTpl.parse({ all: lines, result, defaultYear });
+    return result;
+  }
+
   const rawAmount = valueFromLines(lines, '本期人民币欠款总计', 10, firstStrictAmount)
     || valueFromLines(lines, '本期应还', 10, firstStrictAmount)
     || valueFromLines(lines, '账单金额', 10, firstStrictAmount);

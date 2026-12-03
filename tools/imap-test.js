@@ -81,6 +81,23 @@ function buildMail(opts) {
   }
 
   console.log('');
+  console.log('=== 1a. 多段编码字主题不留空格（工行真实主题）===');
+  {
+    // 长主题被拆成多个 encoded-word，RFC 2047 要求段间空白忽略；
+    // 否则「电子账单」会被解码成「电 子账单」，主题过滤误判为非账单。
+    const enc = (s) => '=?UTF-8?B?' + Buffer.from(s, 'utf8').toString('base64') + '?=';
+    const full = '（补）中国工商银行信用卡电子账单2026年11月（申请单号202612022340031014741161）';
+    const subject = enc('（补）中国工商银行信用卡电') + ' ' + enc('子账单2026年11月（申请') + ' ' + enc('单号202612022340031014741161）');
+    const raw = buildMail({ subject, body: '本期应还 100 元' });
+    const srv = await startServer({ inbox: [{ uid: 151, raw }] });
+    try {
+      const { mails } = await imap.fetchUnseen({ host: '127.0.0.1', port: srv.port, user: 'u@qq.com', pass: 'code', ca: srv.ca, secure: srv.secure !== false });
+      check('多段编码字主题无多余空格', mails[0] && mails[0].subject === full, JSON.stringify(mails[0] && mails[0].subject));
+      check('解码后主题仍含「电子账单」', !!mails[0] && mails[0].subject.indexOf('电子账单') >= 0, mails[0] && mails[0].subject);
+    } finally { await srv.close(); }
+  }
+
+  console.log('');
   console.log('=== 1b. 搜索范围 sinceDays（0=不限天数）===');
   {
     const raw = buildMail({ subject: '招商银行信用卡账单', body: '本期应还 100 元' });

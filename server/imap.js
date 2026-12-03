@@ -268,13 +268,24 @@ function pickBodiesByType(headers, bodyBuf, type) {
 function decodeMimeWords(str) {
   const s = String(str || '');
   if (!/=\?/.test(s)) return decodeMaybeUtf8(s);
-  // 先按 MIME 编码字解码，再对剩余部分做 UTF-8 启发式修正
-  return s.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (all, charset, enc, data) => {
-    let bytes;
-    if (enc.toUpperCase() === 'B') bytes = Buffer.from(data.replace(/[^A-Za-z0-9+/=]/g, ''), 'base64');
-    else bytes = decodeQuotedPrintable(data.replace(/_/g, ' '));
-    return decodeCharset(bytes, charset);
+  // RFC 2047 §6.2：相邻编码字之间的线性空白（含折叠的 CRLF）必须忽略。
+  // 长主题会被拆成多段编码，若保留段间空格就出现「电 子账单」，主题关键词匹配失败。
+  // 按「连续编码字序列」整体处理：序列内空白丢弃、逐段解码后直接拼接；序列外空白照常保留。
+  const seqRe = /(?:=\?[^?]+\?[BbQq]\?[^?]*\?=)(?:[ \t\r\n]+=\?[^?]+\?[BbQq]\?[^?]*\?=)*/g;
+  const wordRe = /=\?([^?]+)\?([BbQq])\?([^?]*)\?=/;
+  const decoded = s.replace(seqRe, (seq) => {
+    const words = seq.match(/=\?[^?]+\?[BbQq]\?[^?]*\?=/g) || [];
+    return words.map((w) => {
+      const m = wordRe.exec(w);
+      if (!m) return w;
+      let bytes;
+      if (m[2].toUpperCase() === 'B') bytes = Buffer.from(m[3].replace(/[^A-Za-z0-9+/=]/g, ''), 'base64');
+      else bytes = decodeQuotedPrintable(m[3].replace(/_/g, ' '));
+      return decodeCharset(bytes, m[1]);
+    }).join('');
   });
+  // 对剩余部分做 UTF-8 启发式修正（兼容未编码却直接写 UTF-8 的标题）
+  return decodeMaybeUtf8(decoded);
 }
 
 /* 启发式：若字符串里的高位字节构成合法 UTF-8 序列，则按 UTF-8 重新解码。
